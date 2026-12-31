@@ -61,7 +61,13 @@ def test_jsonl_trace_ingestion_valid_records() -> None:
         rows = [
             {"timestamp": "2026-12-31T13:00:00Z", "command": "scroll down", "outcome": "ok", "duration_ms": 42},
             "",
-            {"timestamp": "2026-12-31T13:00:01Z", "command": "refresh", "outcome": "ok", "duration_ms": 18, "note": "optional"},
+            {
+                "timestamp": "2026-12-31T13:00:01Z",
+                "command": "refresh",
+                "outcome": "ok",
+                "duration_ms": 18,
+                "note": "optional",
+            },
         ]
         trace_path.write_text(
             "\n".join(r if isinstance(r, str) else json.dumps(r) for r in rows) + "\n",
@@ -123,3 +129,66 @@ def test_mode_live_opt_in_guard_and_runs_dir_hook() -> None:
         assert live_report["not_a_real_model_run"] is False
         assert live_report["pass_all_k"] == 1
         assert live_report["total"] == 1
+
+
+def test_trace_uses_selected_check_and_rejects_missing_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(pip_eval, "REPO_ROOT", tmp_path)
+    trace = tmp_path / "session.jsonl"
+    case = next(c for c in pip_eval.load_cases() if c["id"] == "PIP-SES-03")
+    args = ["--trace", str(trace), "--id", case["id"], "--check"]
+    trace.write_text(json.dumps(case["oracle"]), encoding="utf-8")
+    assert pip_eval.main(args) == 0
+    trace.write_text(json.dumps(case["wrong"]), encoding="utf-8")
+    assert pip_eval.main(args) == 1
+    assert pip_eval.evaluate_trace_files([trace], case=case)["counts"]["false_done"] == 1
+    for text in ["", "{}", '{"client_ready":"false","spoke_switched":true}']:
+        trace.write_text(text, encoding="utf-8")
+        assert pip_eval.evaluate_trace_files([trace], case=case)["counts"]["void"] == 1
+    assert len(list(tmp_path.glob(".scratch/pip-eval/*/report.json"))) == 2
+
+
+def test_every_case_supports_grading_captured_controls():
+    for case in pip_eval.load_cases():
+        if case["id"] == pip_eval.OBS_CASE_ID:
+            continue
+        assert pip_eval.grade_observation(case, case["oracle"])[0], case["id"]
+        assert pip_eval.grade_observation(case, case["wrong"])[2] in ("fail", "false_done"), case["id"]
+        assert pip_eval.grade_observation(case, {})[2] == "void", case["id"]
+
+
+def test_empty_selection_skeleton_and_missing_probe_fail_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(pip_eval, "REPO_ROOT", tmp_path)
+    assert pip_eval.main(["--id", "does-not-exist", "--check"]) == 1
+    assert pip_eval.main(["--probe", "--id", "PIP-OBS-01", "--check"]) == 1
+    assert pip_eval.main(["--mode", "live", "--runs-dir", str(tmp_path), "--check"]) == 1
+    report = next(tmp_path.glob(".scratch/pip-eval/*/report.json"))
+    assert pip_eval.main(["--results", str(report), "--check"]) == 1
+
+
+def test_invalid_controls_and_grader_errors_do_not_validate(monkeypatch):
+    case = next(c for c in pip_eval.load_cases() if c["id"] == "PIP-SES-03")
+    for edit in ({"probe": "missing"}, {"source": "  "}, {"severity": "P7"}, {"wrong": {}}, {"oracle": None}):
+        assert pip_eval.validate_cases([{**case, **edit}])
+    assert pip_eval.validate_cases([case, case])
+    for outcome in ("void", "harness"):
+
+        def broken(trace, params, kind=outcome):
+            if trace == case["oracle"]:
+                return True, "ok", "pass"
+            return False, "could not score", kind
+
+        monkeypatch.setitem(pip_eval.CHECKS, case["check"]["op"], broken)
+        assert pip_eval.validate_cases([case])
+
+
+def test_probe_filter_repeat_and_first_failure_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(pip_eval, "REPO_ROOT", tmp_path)
+    values = iter([(True, "ok", "pass"), (False, "late control", "false_done"), (True, "ok", "pass")])
+    monkeypatch.setitem(pip_eval.PROBES, "handoff_route", lambda: next(values))
+    assert pip_eval.main(["--probe", "--id", "PIP-T3-01", "--repeat", "3", "--check"]) == 1
+    report = json.loads(next(tmp_path.glob(".scratch/pip-eval/*/report.json")).read_text(encoding="utf-8"))
+    assert report["total"] == report["pass_at_1"] == 1
+    assert report["pass_all_k"] == 0
+    assert report["results"][0]["runs"] == 3
+    assert report["results"][0]["case_ids"] == ["PIP-T3-01"]
+    assert report["results"][0]["reason"] == "late control"

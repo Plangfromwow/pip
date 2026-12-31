@@ -35,6 +35,7 @@ pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
 pub const EM_REPLACESEL: u32 = 0x00C2;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
@@ -85,34 +86,141 @@ const MODIFIER_NAMES: [&str; 15] = [
     "fn",
 ];
 
-/// The messages for planned events. Mouse events need a point first (every
-/// planned click starts with a move); modifier keys are refused.
+/// Persistent pointer position and held-button bitmask across background-mode
+/// lines so multi-line freehand drawing (`move X Y`, `hold mouse left`,
+/// `move X2 Y2`, ..., `release mouse`) works in background mode just like in
+/// drive mode.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BgPointerState {
+    pub at: Option<(f64, f64)>,
+    pub buttons: usize,
+    pub pressed_at: Option<(f64, f64)>,
+}
+
+impl BgPointerState {
+    pub fn has_held_buttons(&self) -> bool {
+        self.buttons != 0
+    }
+
+    /// Names of mouse buttons currently held in background mode (matching
+    /// `Held::names` in `freefall_client_core::plan`).
+    pub fn held_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.buttons & MK_LBUTTON != 0 {
+            out.push("mouse_left".to_string());
+        }
+        if self.buttons & MK_RBUTTON != 0 {
+            out.push("mouse_right".to_string());
+        }
+        if self.buttons & MK_MBUTTON != 0 {
+            out.push("mouse_middle".to_string());
+        }
+        out
+    }
+
+    /// Messages that release every held mouse button in background mode.
+    /// When `back` is true (stop/abort), moves back to where the first button
+    /// went down before releasing, matching `Held::let_go_events`.
+    pub fn release_messages(&mut self, back: bool) -> (Vec<String>, Vec<Msg>) {
+        let names = self.held_names();
+        if names.is_empty() {
+            self.pressed_at = None;
+            return (names, Vec::new());
+        }
+        let mut msgs = Vec::new();
+        let target_pt = if back {
+            self.pressed_at.or(self.at)
+        } else {
+            self.at.or(self.pressed_at)
+        };
+        if let Some((x, y)) = target_pt {
+            if back && self.pressed_at.is_some() && self.at != self.pressed_at {
+                msgs.push(Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x,
+                    y,
+                    wparam: self.buttons,
+                });
+            }
+            let mut remaining = self.buttons;
+            for (mk, up) in [
+                (MK_LBUTTON, WM_LBUTTONUP),
+                (MK_RBUTTON, WM_RBUTTONUP),
+                (MK_MBUTTON, WM_MBUTTONUP),
+            ] {
+                if remaining & mk != 0 {
+                    remaining &= !mk;
+                    msgs.push(Msg::Mouse {
+                        msg: up,
+                        x,
+                        y,
+                        wparam: remaining,
+                    });
+                }
+            }
+        }
+        self.buttons = 0;
+        self.pressed_at = None;
+        (names, msgs)
+    }
+
+    pub fn clear(&mut self) {
+        self.at = None;
+        self.buttons = 0;
+        self.pressed_at = None;
+    }
+}
+
+/// The messages for planned events starting from an empty pointer state.
+/// Mouse events need a point first (every planned click starts with a move);
+/// modifier keys are refused.
 pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
+    let mut state = BgPointerState::default();
+    messages_with_state(events, &mut state)
+}
+
+/// The messages for planned events carrying persistent pointer position and
+/// held-button state across batches (`move`, `hold mouse`, `move`, `release mouse`).
+/// Only mutates `state` if the entire batch validates cleanly.
+pub fn messages_with_state(events: &[PlannedEvent], state: &mut BgPointerState) -> Result<Vec<Msg>, String> {
     let mut out = Vec::new();
-    let mut at: Option<(f64, f64)> = None;
-    let mut buttons = 0usize;
+    let mut next = state.clone();
     for e in events {
         match e {
-            PlannedEvent::MouseMove { x, y } => at = Some((*x, *y)),
+            PlannedEvent::MouseMove { x, y } => {
+                next.at = Some((*x, *y));
+                out.push(Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: *x,
+                    y: *y,
+                    wparam: next.buttons,
+                });
+            }
             PlannedEvent::MouseDown { button } | PlannedEvent::MouseUp { button } => {
-                let (x, y) = at.ok_or("bad_command: no point for the click")?;
+                let (x, y) = next.at.ok_or("bad_command: no point for the click")?;
                 let (down, up, mk) = button_msgs(*button);
                 let msg = if matches!(e, PlannedEvent::MouseDown { .. }) {
-                    buttons |= mk;
+                    if next.buttons == 0 {
+                        next.pressed_at = Some((x, y));
+                    }
+                    next.buttons |= mk;
                     down
                 } else {
-                    buttons &= !mk;
+                    next.buttons &= !mk;
+                    if next.buttons == 0 {
+                        next.pressed_at = None;
+                    }
                     up
                 };
                 out.push(Msg::Mouse {
                     msg,
                     x,
                     y,
-                    wparam: buttons,
+                    wparam: next.buttons,
                 });
             }
             PlannedEvent::Scroll { dx, dy } => {
-                let (x, y) = at.ok_or("bad_command: no point for the scroll")?;
+                let (x, y) = next.at.ok_or("bad_command: no point for the scroll")?;
                 // Same units and signs as drive mode's SendInput records (keys::records).
                 let (Some(up), Some(left)) = (keys::wheel_units(*dy), keys::wheel_units(*dx)) else {
                     return Err("scroll distance exceeds the Windows wheel range".into());
@@ -166,6 +274,7 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
             PlannedEvent::Sleep { ms } => out.push(Msg::Sleep { ms: *ms }),
         }
     }
+    *state = next;
     Ok(out)
 }
 
@@ -551,6 +660,12 @@ mod tests {
             messages(&ev).unwrap(),
             vec![
                 Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 120.5,
+                    y: 40.5,
+                    wparam: 0
+                },
+                Msg::Mouse {
                     msg: WM_LBUTTONDOWN,
                     x: 120.5,
                     y: 40.5,
@@ -567,6 +682,58 @@ mod tests {
         assert!(
             messages(&[PlannedEvent::MouseDown { button: Button::Left }]).is_err(),
             "no point"
+        );
+    }
+
+    #[test]
+    fn mouse_move_emits_wm_mousemove_with_button_state() {
+        // Standalone hover posts WM_MOUSEMOVE with no buttons held.
+        let hover = [PlannedEvent::MouseMove { x: 30.0, y: 40.0 }];
+        assert_eq!(
+            messages(&hover).unwrap(),
+            vec![Msg::Mouse {
+                msg: WM_MOUSEMOVE,
+                x: 30.0,
+                y: 40.0,
+                wparam: 0,
+            }]
+        );
+
+        // Moves while a button is held include its MK_* flag in wParam.
+        let drag = [
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 50.0, y: 60.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert_eq!(
+            messages(&drag).unwrap(),
+            vec![
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 10.0,
+                    y: 20.0,
+                    wparam: 0,
+                },
+                Msg::Mouse {
+                    msg: WM_LBUTTONDOWN,
+                    x: 10.0,
+                    y: 20.0,
+                    wparam: MK_LBUTTON,
+                },
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 50.0,
+                    y: 60.0,
+                    wparam: MK_LBUTTON,
+                },
+                Msg::Mouse {
+                    msg: WM_LBUTTONUP,
+                    x: 50.0,
+                    y: 60.0,
+                    wparam: 0,
+                },
+            ]
         );
     }
 
@@ -656,6 +823,12 @@ mod tests {
         assert_eq!(
             messages(&ev).unwrap(),
             vec![
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 1.0,
+                    y: 2.0,
+                    wparam: 0
+                },
                 Msg::Wheel {
                     msg: WM_MOUSEWHEEL,
                     x: 1.0,
@@ -1178,5 +1351,86 @@ mod tests {
             replace_sel_check(&snap("", Some("")), "banana", None),
             Ok(TypedCheck::Unverified(unverified::READ_FAILED))
         );
+    }
+
+    #[test]
+    fn background_pointer_state_supports_multiline_hold_move_release() {
+        let mut state = BgPointerState::default();
+        let m1 = messages_with_state(&[PlannedEvent::MouseMove { x: 100.0, y: 200.0 }], &mut state).unwrap();
+        assert_eq!(
+            m1,
+            vec![Msg::Mouse {
+                msg: WM_MOUSEMOVE,
+                x: 100.0,
+                y: 200.0,
+                wparam: 0,
+            }]
+        );
+        let m2 = messages_with_state(&[PlannedEvent::MouseDown { button: Button::Left }], &mut state).unwrap();
+        assert_eq!(
+            m2,
+            vec![Msg::Mouse {
+                msg: WM_LBUTTONDOWN,
+                x: 100.0,
+                y: 200.0,
+                wparam: MK_LBUTTON,
+            }]
+        );
+        assert_eq!(state.held_names(), vec!["mouse_left"]);
+        let m3 = messages_with_state(&[PlannedEvent::MouseMove { x: 180.0, y: 120.0 }], &mut state).unwrap();
+        assert_eq!(
+            m3,
+            vec![Msg::Mouse {
+                msg: WM_MOUSEMOVE,
+                x: 180.0,
+                y: 120.0,
+                wparam: MK_LBUTTON,
+            }]
+        );
+        let m4 = messages_with_state(&[PlannedEvent::MouseUp { button: Button::Left }], &mut state).unwrap();
+        assert_eq!(
+            m4,
+            vec![Msg::Mouse {
+                msg: WM_LBUTTONUP,
+                x: 180.0,
+                y: 120.0,
+                wparam: 0,
+            }]
+        );
+        assert!(!state.has_held_buttons());
+    }
+
+    #[test]
+    fn background_pointer_state_let_go_returns_to_press_point_before_release() {
+        let mut state = BgPointerState::default();
+        messages_with_state(
+            &[
+                PlannedEvent::MouseMove { x: 50.0, y: 60.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseMove { x: 200.0, y: 210.0 },
+            ],
+            &mut state,
+        )
+        .unwrap();
+        let (names, msgs) = state.release_messages(true);
+        assert_eq!(names, vec!["mouse_left"]);
+        assert_eq!(
+            msgs,
+            vec![
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 50.0,
+                    y: 60.0,
+                    wparam: MK_LBUTTON,
+                },
+                Msg::Mouse {
+                    msg: WM_LBUTTONUP,
+                    x: 50.0,
+                    y: 60.0,
+                    wparam: 0,
+                },
+            ]
+        );
+        assert!(!state.has_held_buttons());
     }
 }

@@ -31,14 +31,14 @@ DEFAULT_LANGUAGE = "en"
 DEFAULT_DEVICE = "auto"
 DEFAULT_COMPUTE_TYPE = "auto"
 DEFAULT_THRESHOLD = 0.015
-DEFAULT_END_SILENCE_MS = 550
+DEFAULT_END_SILENCE_MS = 650
 DEFAULT_PRE_ROLL_MS = 200
 DEFAULT_MIN_UTTERANCE_MS = 250
 DEFAULT_MAX_UTTERANCE_MS = 15000
 DEFAULT_LEVEL_INTERVAL_MS = 100
 INITIAL_PROMPT = (
-    "Hey Pip. Go to sleep Pip. "
-    "Draw a circle, box, arrow, highlight, clear."
+    "Hey Pip. Go to sleep Pip. Excalidraw. "
+    "Draw a house, circle, box, arrow, highlight, clear."
 )
 
 # Common Whisper hallucinations emitted on near-silent audio.
@@ -403,6 +403,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--end-silence-ms",
         type=int,
         default=int(os.environ.get("FREEFALL_WHISPER_END_SILENCE_MS", DEFAULT_END_SILENCE_MS)),
+        help="Quiet time before finalizing speech (default: %(default)s ms).",
     )
     parser.add_argument("--pre-roll-ms", type=int, default=DEFAULT_PRE_ROLL_MS)
     parser.add_argument("--min-utterance-ms", type=int, default=DEFAULT_MIN_UTTERANCE_MS)

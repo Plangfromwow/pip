@@ -302,6 +302,38 @@ pub struct ThreadFocus {
     pub active: (isize, bool),
 }
 
+impl ThreadFocus {
+    pub(crate) fn checked(self) -> Result<Self, &'static str> {
+        if [self.focus, self.caret, self.active]
+            .iter()
+            .any(|&(h, own)| h != 0 && !own)
+        {
+            return Err("off_target_window");
+        }
+        Ok(self)
+    }
+}
+
+/// A key line stays on the control it started on, including while waiting
+/// for read-back or for a pause between characters. A change aborts the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyRoute {
+    pub top: isize,
+    pub focus: ThreadFocus,
+    pub hwnd: isize,
+    pub rect: [i32; 4],
+}
+
+impl KeyRoute {
+    pub fn check(self, now: Self) -> Result<(), &'static str> {
+        now.focus.checked()?;
+        if self != now {
+            return Err("stale_target");
+        }
+        Ok(())
+    }
+}
+
 /// Target window chosen for background key/char messages (public #1155).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyTarget {
@@ -355,10 +387,7 @@ pub fn background_key_target(
     children: &[ChildWindow],
     top: isize,
 ) -> Result<KeyTarget, &'static str> {
-    let ThreadFocus { focus, caret, active } = thread;
-    if [focus, caret, active].iter().any(|&(h, own)| h != 0 && !own) {
-        return Err("off_target_window");
-    }
+    let ThreadFocus { focus, caret, active } = thread.checked()?;
     if let Some(h) = [focus.0, caret.0].into_iter().find(|h| *h != 0) {
         return Ok(KeyTarget::Focus(h));
     }
@@ -426,6 +455,134 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
         let want = exe_stem(name, any_case);
         !want.is_empty() && exe_stem(image_path, any_case).eq_ignore_ascii_case(want)
     })
+}
+
+/// Follow GW_OWNER from a top-level window. Stop on invalid/cyclic chains
+/// even if the desktop is changing during the walk.
+pub(crate) fn belongs_to(mut top: isize, bound: isize, owner: &dyn Fn(isize) -> isize) -> bool {
+    for _ in 0..32 {
+        if top == 0 {
+            return false;
+        }
+        if top == bound {
+            return true;
+        }
+        top = owner(top);
+    }
+    false
+}
+
+/// A fresh bounds probe returns None on ownership, visibility or scope loss.
+pub(crate) fn plan_is_current(planned: &[RawWindow], bound: isize, rect: impl Fn(isize) -> Option<[i32; 4]>) -> bool {
+    planned.iter().any(|w| w.hwnd == bound) && planned.iter().all(|w| rect(w.hwnd) == Some(w.bounds))
+}
+
+pub(crate) fn scoped_windows(
+    mut windows: Vec<(isize, WindowInfo)>,
+    target: TargetBinding,
+    bound: isize,
+    display: [f64; 4],
+    owner: &dyn Fn(isize) -> isize,
+) -> Vec<(isize, WindowInfo)> {
+    windows.retain(|(_, w)| w.owner == target && w.on_screen && overlaps(w.rect, display));
+    if !windows.iter().any(|(h, _)| *h == bound) {
+        return Vec::new();
+    }
+    windows.retain(|(h, _)| belongs_to(*h, bound, owner));
+    windows
+}
+
+pub(crate) fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    (a[0] + a[2]).min(b[0] + b[2]) > a[0].max(b[0]) && (a[1] + a[3]).min(b[1] + b[3]) > a[1].max(b[1])
+}
+
+/// Match core's private_display rule, including the first display on ties.
+pub(crate) fn display_for_window(rect: [f64; 4], displays: &[[f64; 4]]) -> Option<[f64; 4]> {
+    let mut best = None;
+    let mut largest = 0.;
+    for &d in displays {
+        let w = (rect[0] + rect[2]).min(d[0] + d[2]) - rect[0].max(d[0]);
+        let h = (rect[1] + rect[3]).min(d[1] + d[3]) - rect[1].max(d[1]);
+        if w > 0. && h > 0. && w * h > largest {
+            largest = w * h;
+            best = Some(d);
+        }
+    }
+    best
+}
+
+/// A launch probe can find a different instance of the same executable.
+/// Resolve the process and HWND together, after applying the display scope.
+pub(crate) struct WindowRequest<'a> {
+    pub app: &'a str,
+    pub title: Option<&'a str>,
+    pub displays: &'a [[f64; 4]],
+    pub foreground: isize,
+}
+
+impl WindowRequest<'_> {
+    pub fn resolve(
+        &self,
+        raws: &[RawWindow],
+        start: &dyn Fn(u32) -> Option<u64>,
+        image: &dyn Fn(u32) -> Option<String>,
+        title: &dyn Fn(isize) -> String,
+        owner_hwnd: &dyn Fn(isize) -> isize,
+    ) -> Result<(TargetBinding, isize), String> {
+        if let Some(why) = refusal(self.app) {
+            return Err(why);
+        }
+        let needle = self.title.map(|s| s.trim().to_ascii_lowercase());
+        let mut candidate = None;
+        let mut ambiguous = false;
+        for w in raws {
+            if !w.on_screen()
+                || w.hwnd == 0
+                || is_shell_window(&w.class)
+                || !self.displays.iter().any(|&d| overlaps(w.rect(), d))
+            {
+                continue;
+            }
+            // A named popup is a valid explicit scope. Automatic selection
+            // treats popups as part of the independent window that owns them.
+            if needle.is_none()
+                && (w.tool
+                    || owner_hwnd(w.hwnd) != 0
+                    || (exe_matches(self.app, "explorer") && !FOLDER_CLASSES.contains(&w.class.as_str())))
+            {
+                continue;
+            }
+            let pid = owner(w).0;
+            let Some(start_time) = start(pid) else { continue };
+            if !image(pid).is_some_and(|path| exe_matches(&path, self.app)) {
+                continue;
+            }
+            let current = (TargetBinding { pid, start_time }, w.hwnd);
+            if let Some(needle) = &needle {
+                if !needle.is_empty() && title(w.hwnd).to_ascii_lowercase().contains(needle) {
+                    return Ok(current); // explicit title retains topmost-match semantics
+                }
+                continue;
+            }
+            if belongs_to(self.foreground, w.hwnd, owner_hwnd) {
+                return Ok(current);
+            }
+            ambiguous |= candidate.replace(current).is_some();
+        }
+        if ambiguous {
+            return Err(format!(
+                "multiple visible windows of {:?} match; bring one to the foreground or specify --window TITLE",
+                self.app
+            ));
+        }
+        candidate.ok_or_else(|| match self.title {
+            Some(title) => format!(
+                "no visible window of {:?} matching --window {title:?} on the selected display(s)",
+                self.app
+            ),
+            None => format!("no eligible window of {:?} on the selected display(s)", self.app),
+        })
+    }
 }
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
@@ -590,6 +747,224 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    const LEFT: [f64; 4] = [-1600., -100., 1600., 900.];
+    const RIGHT: [f64; 4] = [0., 0., 1920., 1080.];
+
+    fn popup_owner(h: isize) -> isize {
+        match h {
+            4 => 3,
+            3 => 2,
+            5 => 1,
+            6 => 6, // malformed owner chain
+            _ => 0,
+        }
+    }
+
+    fn resolve(
+        windows: &[RawWindow],
+        displays: &[[f64; 4]],
+        foreground: isize,
+        title: Option<&str>,
+    ) -> Result<(TargetBinding, isize), String> {
+        WindowRequest {
+            app: "chrome",
+            title,
+            displays,
+            foreground,
+        }
+        .resolve(
+            windows,
+            &|p| Some(p as u64 + 10),
+            &|p| Some(if p == 99 { "other.exe" } else { "Chrome.EXE" }.into()),
+            &|h| format!("Title {h}"),
+            &popup_owner,
+        )
+    }
+
+    #[test]
+    fn private_selection_requires_a_unique_root_or_matching_foreground() {
+        let window = |h| raw(h, 10, [20, 20, 800, 600]);
+        let windows = [window(4), window(3), window(1), window(2)];
+        for front in [0, 6, 99] {
+            assert!(
+                resolve(&windows, &[RIGHT], front, None)
+                    .unwrap_err()
+                    .contains("--window")
+            );
+        }
+        for front in [2, 3, 4] {
+            assert_eq!(resolve(&windows, &[RIGHT], front, None).unwrap().1, 2);
+        }
+        assert_eq!(resolve(&windows, &[RIGHT], 1, None).unwrap().1, 1);
+        assert_eq!(resolve(&windows, &[RIGHT], 1, Some("TITLE 2")).unwrap().1, 2);
+        assert_eq!(resolve(&windows, &[RIGHT], 1, Some("Title 3")).unwrap().1, 3);
+        assert!(resolve(&windows, &[RIGHT], 1, Some("missing")).is_err());
+        assert!(resolve(&windows[..2], &[RIGHT], 3, None).is_err());
+    }
+
+    #[test]
+    fn display_and_title_choose_the_process_together_even_across_instances() {
+        let windows = [
+            raw(8, 99, [-400, 0, -10, 300]),
+            raw(1, 10, [0, 20, 900, 700]),
+            raw(2, 20, [-1200, -50, 0, 650]),
+        ];
+        let left = (
+            TargetBinding {
+                pid: 20,
+                start_time: 30,
+            },
+            2,
+        );
+        assert_eq!(resolve(&windows, &[LEFT], 1, None).unwrap(), left);
+        assert_eq!(resolve(&windows, &[LEFT, RIGHT], 2, None).unwrap(), left);
+        assert_eq!(resolve(&windows, &[LEFT, RIGHT], 1, Some("title 2")).unwrap(), left);
+        assert!(resolve(&windows, &[RIGHT], 2, Some("title 2")).is_err());
+        assert!(resolve(&windows, &[LEFT, RIGHT], 8, None).is_err());
+        assert!(resolve(&windows, &[], 1, None).is_err());
+    }
+
+    #[test]
+    fn automatic_selection_skips_tools_shell_hidden_and_off_desktop_windows() {
+        let window = |h| raw(h, 1, [0, 0, 200, 200]);
+        let windows = [
+            RawWindow {
+                tool: true,
+                ..window(10)
+            },
+            RawWindow {
+                class: "WorkerW".into(),
+                ..window(11)
+            },
+            RawWindow {
+                iconic: true,
+                ..window(12)
+            },
+            RawWindow {
+                cloaked: true,
+                ..window(13)
+            },
+            raw(14, 1, [2000, 0, 3000, 800]),
+            window(1),
+        ];
+        assert_eq!(resolve(&windows, &[RIGHT], 10, None).unwrap().1, 1);
+    }
+
+    #[test]
+    fn bound_scope_preserves_popup_z_order_and_never_promotes_a_sibling() {
+        let target = TargetBinding { pid: 1, start_time: 7 };
+        let mut windows: Vec<_> = [4, 3, 5, 1, 2]
+            .into_iter()
+            .map(|h| {
+                (
+                    h,
+                    WindowInfo {
+                        owner: target,
+                        on_screen: true,
+                        rect: RIGHT,
+                    },
+                )
+            })
+            .collect();
+        let scope = |list| scoped_windows(list, target, 2, RIGHT, &popup_owner);
+        assert_eq!(
+            scope(windows.clone()).iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+            [4, 3, 2]
+        );
+        windows[0].1.owner.pid = 42;
+        assert_eq!(scope(windows.clone()).len(), 2);
+        windows[4].1.owner.start_time += 1;
+        assert!(scope(windows.clone()).is_empty());
+        windows[4].1.owner = target;
+        windows[4].1.on_screen = false;
+        assert!(scope(windows.clone()).is_empty());
+        windows.pop();
+        assert!(scope(windows).is_empty());
+    }
+
+    #[test]
+    fn a_move_or_close_during_grab_invalidates_the_pointer_layout() {
+        let root = raw(2, 7, [40, 50, 900, 800]);
+        let popup = raw(3, 7, [80, 60, 500, 400]);
+        let planned = [popup, root];
+        let live = |h| planned.iter().find(|w| w.hwnd == h).map(|w| w.bounds);
+        assert!(plan_is_current(&planned, 2, live));
+        assert!(!plan_is_current(&planned, 1, live));
+        assert!(!plan_is_current(&planned, 2, |h| if h == 3 { None } else { live(h) }));
+        assert!(!plan_is_current(&planned, 2, |h| if h == 2 {
+            Some([41, 50, 901, 800])
+        } else {
+            live(h)
+        }));
+    }
+
+    #[test]
+    fn a_popup_elsewhere_cannot_redirect_capture_or_keys() {
+        let rect = [-200., 20., 600., 400.];
+        assert_eq!(display_for_window(rect, &[LEFT, RIGHT]), Some(RIGHT));
+        assert_eq!(display_for_window(rect, &[LEFT]), Some(LEFT));
+        let owner = TargetBinding { pid: 7, start_time: 1 };
+        let window = |rect| WindowInfo {
+            owner,
+            rect,
+            on_screen: true,
+        };
+        let list = vec![(3, window(LEFT)), (2, window(rect))];
+        assert_eq!(
+            scoped_windows(list, owner, 2, RIGHT, &popup_owner),
+            vec![(2, window(rect))]
+        );
+        let moved = vec![(3, window(RIGHT)), (2, window(LEFT))];
+        assert!(scoped_windows(moved, owner, 2, RIGHT, &popup_owner).is_empty());
+    }
+
+    #[test]
+    fn key_route_rejects_changed_focus_sibling_popup_and_moved_control() {
+        let route = KeyRoute {
+            top: 2,
+            hwnd: 20,
+            rect: [10, 10, 50, 50],
+            focus: ThreadFocus {
+                focus: (20, true),
+                active: (2, true),
+                ..Default::default()
+            },
+        };
+        assert_eq!(route.check(route), Ok(()));
+        for next in [
+            KeyRoute { top: 3, ..route },
+            KeyRoute { hwnd: 21, ..route },
+            KeyRoute {
+                rect: [11, 10, 51, 50],
+                ..route
+            },
+            KeyRoute {
+                focus: ThreadFocus {
+                    focus: (21, true),
+                    ..route.focus
+                },
+                ..route
+            },
+            KeyRoute {
+                focus: ThreadFocus::default(),
+                ..route
+            },
+        ] {
+            assert_eq!(route.check(next), Err("stale_target"));
+        }
+        let sibling = ThreadFocus {
+            active: (1, false),
+            ..route.focus
+        };
+        assert_eq!(
+            route.check(KeyRoute {
+                focus: sibling,
+                ..route
+            }),
+            Err("off_target_window")
+        );
     }
 
     #[test]

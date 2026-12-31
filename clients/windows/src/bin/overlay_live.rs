@@ -3,10 +3,16 @@
 //! Protocol (one command per line, case-insensitive verbs):
 //!   STATE asleep|awake|listening|heard [text]
 //!   LEVEL <0..1>
+//!   MONITOR <virtual-x> <virtual-y> <width> <height>
 //!   SHOW circle|box|arrow|highlight|clear
-//!   POINTER <x> <y>
-//!   CLICK <x> <y>
+//!   POINTER <x> <y> [action]
+//!   CLICK <x> <y> [action]
 //!   SAY <text>
+//!   DRAW <x-draw line>
+//!   DRAW_CLEAR
+//!   CONFIRM <id> <seconds> <summary>
+//!   CONFIRM_CLEAR [id]
+//!   USAGE [summary text]
 //!   DONE
 //!   FAIL
 //!   QUIT
@@ -16,42 +22,32 @@
 use std::io::{self, BufRead};
 use std::time::{Duration, Instant};
 
+use freefall_client_core::draw::{DrawColor, DrawCommand, DrawShape, DrawState, parse_draw_line};
+use freefall_windows::win::draw_bridge;
 use freefall_windows::win::overlay::{
-    OverlayColor, OverlayItem, OverlaySnapshot, VirtualBounds, primary_monitor_rect, virtual_to_canvas,
+    OverlayColor, OverlayItem, OverlaySnapshot, TagIcon, TargetTag, VirtualBounds, primary_monitor_rect,
+    virtual_to_canvas,
 };
 
-// Freefall macOS/Skydive palette (Dynamic Island / obsidian glass dark mode).
-const CANOPY_HI: OverlayColor = OverlayColor::rgb(0xFF, 0x9E, 0x75);
-const CANOPY: OverlayColor = OverlayColor::rgb(0xFF, 0x66, 0x36);
-const HOLD: OverlayColor = OverlayColor::rgb(0xFF, 0xC2, 0x33);
-const CUTAWAY: OverlayColor = OverlayColor::rgb(0xFF, 0x5C, 0x7A);
+// Pip darker-purple palette (obsidian-plum glass dark mode).
+const CANOPY: OverlayColor = OverlayColor::rgb(0x7C, 0x3A, 0xED);
+const HOLD: OverlayColor = OverlayColor::rgb(0xFB, 0xBF, 0x24);
 const LANDED: OverlayColor = OverlayColor::rgb(0x36, 0xD3, 0x99);
-const SKY: OverlayColor = OverlayColor::rgb(0x5E, 0xC4, 0xFF);
+const SKY: OverlayColor = OverlayColor::rgb(0xA7, 0x8B, 0xFA);
 
-const BUBBLE_BG: OverlayColor = OverlayColor::rgba(0x1D, 0x21, 0x2C, 232);
-const BUBBLE_BORDER: OverlayColor = OverlayColor::rgba(255, 255, 255, 42);
-const BUBBLE_FG: OverlayColor = OverlayColor::rgba(0xF8, 0xFA, 0xFC, 250);
-const BUBBLE_FG_HEARD: OverlayColor = OverlayColor::rgba(0xCF, 0xD6, 0xE3, 232);
-
-const BUBBLE_MAX_W: f32 = 300.0;
-const BUBBLE_PAD_X: f32 = 16.0;
-const BUBBLE_PAD_Y: f32 = 12.0;
-const BUBBLE_LINE_H: f32 = 21.0;
-const BUBBLE_FADE_S: f32 = 0.40;
-const MAX_TRAIL_DOTS: usize = 16;
-const TRAIL_STEP_S: f32 = 0.016;
-const TRAIL_LIFE_S: f32 = 0.26;
-const RIPPLE_LIFE_S: f32 = 0.65;
-const SHAKE_LIFE_S: f32 = 0.40;
-const DROP_FADE_S: f32 = 0.28;
+const CONFIRM_MAX_SECS: f32 = 3600.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum VoiceState {
+    Idle,
     Asleep,
     Awake,
     Listening,
     Heard,
-    Other(String),
+    Done,
+    Failed,
+    Cancelled,
+    Unverified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,125 +59,95 @@ enum ActiveShape {
     Highlight,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RippleKind {
-    Click,
-    Done,
+#[derive(Debug, Clone)]
+struct Focus {
+    point: (f32, f32), // virtual desktop coordinates
+    action: String,
+    guide_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
-struct FlightAnim {
-    from: (f32, f32),
-    to: (f32, f32),
-    ctrl: (f32, f32),
-    start: Instant,
-    duration_s: f32,
-    ripple_on_arrive: bool,
+struct ConfirmState {
+    id: String,
+    summary: String,
+    started_at: Instant,
+    duration: Duration,
 }
 
-#[derive(Debug, Clone)]
-struct TrailSample {
-    x: f32,
-    y: f32,
-    born: Instant,
-}
+impl ConfirmState {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.duration
+            .saturating_sub(now.saturating_duration_since(self.started_at))
+    }
 
-#[derive(Debug, Clone)]
-struct RippleAnim {
-    x: f32,
-    y: f32,
-    born: Instant,
-    kind: RippleKind,
-}
+    fn remaining_secs_ceil(&self, now: Instant) -> u64 {
+        let remaining = self.remaining(now);
+        remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
+    }
 
-#[derive(Debug, Clone)]
-struct SpeechBubbleState {
-    text: String,
-    is_heard: bool,
-    born: Instant,
-    type_duration_s: f32,
-    hold_until_s: f32,
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= self.duration
+    }
 }
 
 #[derive(Debug, Clone)]
 struct LiveState {
     voice: VoiceState,
-    subtitle: String,
-    mic_level: f32,
-    smooth_mic: f32,
+    running: bool,
     shape: ActiveShape,
-    // Drop pointer state in virtual screen coords (or target-relative once initialized).
-    drop_pos: (f32, f32),
-    drop_initialized: bool,
-    drop_opacity: f32,
-    drop_color: OverlayColor,
-    drop_angle_deg: f32,
-    drop_scale: f32,
-    last_state_change: Instant,
-    last_tick: Instant,
-    last_trail: Instant,
-    flight: Option<FlightAnim>,
-    trail: Vec<TrailSample>,
-    ripples: Vec<RippleAnim>,
-    shake_start: Option<Instant>,
-    bubble: Option<SpeechBubbleState>,
+    draw_state: DrawState,
+    confirm: Option<ConfirmState>,
+    usage_text: Option<String>,
+    focus: Option<Focus>,
+    response: Option<(String, Instant)>,
     default_target: VirtualBounds,
-}
-
-impl Default for LiveState {
-    fn default() -> Self {
-        Self::new(primary_monitor_rect(), Instant::now())
-    }
+    last_tick: Instant,
 }
 
 impl LiveState {
     fn new(target: VirtualBounds, now: Instant) -> Self {
-        let start_x = target.x as f32 + target.width as f32 * 0.5;
-        let start_y = target.y as f32 + target.height as f32 * 0.44;
         Self {
-            voice: VoiceState::Asleep,
-            subtitle: "say \"hey pip\"".into(),
-            mic_level: 0.0,
-            smooth_mic: 0.0,
+            voice: VoiceState::Idle,
+            running: false,
             shape: ActiveShape::None,
-            drop_pos: (start_x, start_y),
-            drop_initialized: true,
-            drop_opacity: 0.0,
-            drop_color: CANOPY,
-            drop_angle_deg: 0.0,
-            drop_scale: 1.0,
-            last_state_change: now,
-            last_tick: now,
-            last_trail: now,
-            flight: None,
-            trail: Vec::new(),
-            ripples: Vec::new(),
-            shake_start: None,
-            bubble: None,
+            draw_state: DrawState::new(),
+            confirm: None,
+            usage_text: None,
+            focus: None,
+            response: None,
             default_target: target,
+            last_tick: now,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum LiveCmd {
-    State { state: VoiceState, text: Option<String> },
+    State {
+        state: VoiceState,
+        text: Option<String>,
+    },
     Level(f32),
+    Monitor(VirtualBounds),
     Show(ActiveShape),
-    Pointer { x: f32, y: f32, click: bool },
+    Pointer {
+        x: f32,
+        y: f32,
+        action: String,
+    },
     Say(String),
+    Draw(DrawCommand),
+    DrawClear,
+    Confirm {
+        id: String,
+        duration: Duration,
+        summary: String,
+    },
+    ConfirmClear(Option<String>),
+    Usage(Option<String>),
     Done,
     Fail,
     Quit,
-}
-
-fn parse_coords(rest: &str) -> Result<(f32, f32), String> {
-    let mut parts = rest.split_whitespace();
-    let xs = parts.next().ok_or_else(|| "missing x coordinate".to_string())?;
-    let ys = parts.next().ok_or_else(|| "missing y coordinate".to_string())?;
-    let x = xs.parse::<f32>().map_err(|_| format!("invalid x coordinate: {xs}"))?;
-    let y = ys.parse::<f32>().map_err(|_| format!("invalid y coordinate: {ys}"))?;
-    Ok((x, y))
 }
 
 fn parse_line(line: &str) -> Result<Option<LiveCmd>, String> {
@@ -209,7 +175,8 @@ fn parse_line(line: &str) -> Result<Option<LiveCmd>, String> {
                 "awake" => VoiceState::Awake,
                 "listening" => VoiceState::Listening,
                 "heard" => VoiceState::Heard,
-                other => VoiceState::Other(other.to_string()),
+                "thinking" => VoiceState::Heard,
+                _ => VoiceState::Awake,
             };
             let text = if text_raw.is_empty() {
                 None
@@ -217,6 +184,18 @@ fn parse_line(line: &str) -> Result<Option<LiveCmd>, String> {
                 Some(text_raw.to_string())
             };
             Ok(Some(LiveCmd::State { state, text }))
+        }
+        "MONITOR" => {
+            let mut parts = rest.split_whitespace();
+            let mut next = || parts.next().and_then(|s| s.parse::<i32>().ok());
+            if let (Some(x), Some(y), Some(width), Some(height)) = (next(), next(), next(), next())
+                && parts.next().is_none()
+                && width > 0 && height > 0
+                && x.checked_add(width).is_some() && y.checked_add(height).is_some()
+            {
+                return Ok(Some(LiveCmd::Monitor(VirtualBounds { x, y, width, height })));
+            }
+            Err("MONITOR requires x y width height with positive dimensions".into())
         }
         "LEVEL" => {
             let level = rest
@@ -235,19 +214,71 @@ fn parse_line(line: &str) -> Result<Option<LiveCmd>, String> {
             };
             Ok(Some(LiveCmd::Show(shape)))
         }
-        "POINTER" | "MOVE" => {
-            let (x, y) = parse_coords(rest)?;
-            Ok(Some(LiveCmd::Pointer { x, y, click: false }))
-        }
-        "CLICK" => {
-            let (x, y) = parse_coords(rest)?;
-            Ok(Some(LiveCmd::Pointer { x, y, click: true }))
+        "POINTER" | "MOVE" | "CLICK" => {
+            let mut parts = rest.split_whitespace();
+            let mut coord = || {
+                parts
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| "expected finite pointer coordinates".to_string())
+            };
+            let (x, y) = (coord()?, coord()?);
+            let label = parts.collect::<Vec<_>>().join(" ");
+            let action = if !label.is_empty() {
+                label
+            } else if verb.eq_ignore_ascii_case("click") {
+                "Clicking".into()
+            } else {
+                "Working".into()
+            };
+            Ok(Some(LiveCmd::Pointer { x, y, action }))
         }
         "SAY" | "BUBBLE" => {
             if rest.is_empty() {
                 return Ok(None);
             }
             Ok(Some(LiveCmd::Say(rest.to_string())))
+        }
+        "DRAW" => {
+            if rest.is_empty() {
+                return Err("DRAW requires an x-draw command".into());
+            }
+            let cmd = parse_draw_line(rest).ok_or_else(|| format!("invalid DRAW command: {rest}"))?;
+            Ok(Some(LiveCmd::Draw(cmd)))
+        }
+        "DRAW_CLEAR" => Ok(Some(LiveCmd::DrawClear)),
+        "CONFIRM" => {
+            let (id, after_id) = rest
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| "CONFIRM requires <id> <seconds> <summary>".to_string())?;
+            let after_id = after_id.trim();
+            let (secs_raw, summary_raw) = after_id
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| "CONFIRM requires <id> <seconds> <summary>".to_string())?;
+            let secs = secs_raw
+                .parse::<f32>()
+                .map_err(|_| format!("invalid CONFIRM seconds: {secs_raw}"))?;
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(format!("CONFIRM seconds must be > 0: {secs_raw}"));
+            }
+            let summary = summary_raw.trim();
+            if summary.is_empty() {
+                return Err("CONFIRM requires a non-empty summary".into());
+            }
+            Ok(Some(LiveCmd::Confirm {
+                id: id.to_string(),
+                duration: Duration::from_secs_f32(secs.min(CONFIRM_MAX_SECS)),
+                summary: summary.to_string(),
+            }))
+        }
+        "CONFIRM_CLEAR" => {
+            let id = if rest.is_empty() { None } else { Some(rest.to_string()) };
+            Ok(Some(LiveCmd::ConfirmClear(id)))
+        }
+        "USAGE" => {
+            let text = if rest.is_empty() { None } else { Some(rest.to_string()) };
+            Ok(Some(LiveCmd::Usage(text)))
         }
         "DONE" => Ok(Some(LiveCmd::Done)),
         "FAIL" => Ok(Some(LiveCmd::Fail)),
@@ -256,502 +287,687 @@ fn parse_line(line: &str) -> Result<Option<LiveCmd>, String> {
     }
 }
 
-fn ease_in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+fn default_draw_color(cmd: &DrawCommand) -> DrawCommand {
+    let mut out = cmd.clone();
+    if out.options.color.is_none() {
+        out.options.color = Some(DrawColor::rgb(CANOPY.r, CANOPY.g, CANOPY.b));
+    }
+    out
+}
+
+fn draw_focus_point(shape: &DrawShape) -> Option<(f32, f32)> {
+    match *shape {
+        DrawShape::Circle {
+            x,
+            y,
+            element: None,
+            ..
+        } => Some((x, y)),
+        DrawShape::Box {
+            x,
+            y,
+            w,
+            h,
+            element: None,
+            ..
+        } => Some((x + w * 0.5, y + h * 0.5)),
+        DrawShape::Ellipse {
+            x,
+            y,
+            w,
+            h,
+            element: None,
+            ..
+        } => Some((x + w * 0.5, y + h * 0.5)),
+        DrawShape::Arrow {
+            x2,
+            y2,
+            element: None,
+            ..
+        } => Some((x2, y2)),
+        DrawShape::Step {
+            x,
+            y,
+            element: None,
+            ..
+        } => Some((x, y)),
+        _ => None,
     }
 }
 
-fn quad_bezier(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), t: f32) -> (f32, f32) {
-    let u = 1.0 - t;
-    (
-        u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0,
-        u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1,
-    )
-}
-
-fn quad_bezier_tangent(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), t: f32) -> (f32, f32) {
-    let u = 1.0 - t;
-    (
-        2.0 * u * (p1.0 - p0.0) + 2.0 * t * (p2.0 - p1.0),
-        2.0 * u * (p1.1 - p0.1) + 2.0 * t * (p2.1 - p1.1),
-    )
-}
-
-fn upward_arc_control(from: (f32, f32), to: (f32, f32)) -> (f32, f32) {
-    let mx = (from.0 + to.0) * 0.5;
-    let my = (from.1 + to.1) * 0.5;
-    let dx = to.0 - from.0;
-    let dy = to.1 - from.1;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 1.0 {
-        return (mx, my);
+fn offset_overlay_item(item: OverlayItem, ox: f32, oy: f32) -> OverlayItem {
+    if ox == 0.0 && oy == 0.0 {
+        return item;
     }
-    let lift = (dist * 0.22).min(110.0);
-    // Always bow upward (negative Y on screen).
-    let (mut nx, mut ny) = (-dy / dist, dx / dist);
-    if ny > 0.0 {
-        nx = -nx;
-        ny = -ny;
-    }
-    (mx + nx * lift, my + ny * lift)
-}
-
-fn make_bubble(text: String, is_heard: bool, now: Instant) -> SpeechBubbleState {
-    let chars = text.chars().count().max(1);
-    let words = text.split_whitespace().count().max(1);
-    let per_char = (0.9_f32 / chars as f32).min(0.022);
-    let type_duration_s = per_char * chars as f32;
-    let hold_until_s = type_duration_s + 3.0 + 0.04 * words as f32;
-    SpeechBubbleState {
-        text,
-        is_heard,
-        born: now,
-        type_duration_s,
-        hold_until_s,
-    }
-}
-
-fn estimate_bubble_size(text: &str) -> (f32, f32) {
-    let char_w = 7.4;
-    let inner_max = BUBBLE_MAX_W - BUBBLE_PAD_X * 2.0;
-    let max_chars_per_line = (inner_max / char_w).floor().max(12.0) as usize;
-
-    let mut longest_line = 0usize;
-    let mut lines = 0usize;
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            lines += 1;
-            continue;
+    match item {
+        OverlayItem::TargetTag(mut tag) => {
+            tag.x += ox;
+            tag.y += oy;
+            tag.tail_y += oy;
+            OverlayItem::TargetTag(tag)
         }
-        let mut cur = 0usize;
-        for word in trimmed.split_whitespace() {
-            let wl = word.chars().count();
-            if cur == 0 {
-                cur = wl;
-            } else if cur + 1 + wl <= max_chars_per_line {
-                cur += 1 + wl;
-            } else {
-                longest_line = longest_line.max(cur);
-                lines += 1;
-                cur = wl;
-            }
-            if cur > max_chars_per_line {
-                longest_line = longest_line.max(max_chars_per_line);
-                lines += 1;
-                cur = cur % max_chars_per_line;
-            }
-        }
-        longest_line = longest_line.max(cur);
-        lines += 1;
+        OverlayItem::Box {
+            x,
+            y,
+            w,
+            h,
+            color,
+            stroke_width,
+            radius,
+        } => OverlayItem::Box {
+            x: x + ox,
+            y: y + oy,
+            w,
+            h,
+            color,
+            stroke_width,
+            radius,
+        },
+        OverlayItem::Highlight {
+            x,
+            y,
+            w,
+            h,
+            fill,
+            border,
+            stroke_width,
+            radius,
+        } => OverlayItem::Highlight {
+            x: x + ox,
+            y: y + oy,
+            w,
+            h,
+            fill,
+            border,
+            stroke_width,
+            radius,
+        },
+        OverlayItem::Circle {
+            cx,
+            cy,
+            radius,
+            color,
+            fill,
+            stroke_width,
+        } => OverlayItem::Circle {
+            cx: cx + ox,
+            cy: cy + oy,
+            radius,
+            color,
+            fill,
+            stroke_width,
+        },
+        OverlayItem::Ellipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            color,
+            fill,
+            stroke_width,
+        } => OverlayItem::Ellipse {
+            cx: cx + ox,
+            cy: cy + oy,
+            rx,
+            ry,
+            color,
+            fill,
+            stroke_width,
+        },
+        OverlayItem::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            stroke_width,
+        } => OverlayItem::Line {
+            x1: x1 + ox,
+            y1: y1 + oy,
+            x2: x2 + ox,
+            y2: y2 + oy,
+            color,
+            stroke_width,
+        },
+        OverlayItem::Arrow {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            stroke_width,
+            head_size,
+            curved,
+            label,
+        } => OverlayItem::Arrow {
+            x1: x1 + ox,
+            y1: y1 + oy,
+            x2: x2 + ox,
+            y2: y2 + oy,
+            color,
+            stroke_width,
+            head_size,
+            curved,
+            label,
+        },
+        OverlayItem::Stroke {
+            points,
+            color,
+            stroke_width,
+        } => OverlayItem::Stroke {
+            points: points.into_iter().map(|(x, y)| (x + ox, y + oy)).collect(),
+            color,
+            stroke_width,
+        },
+        OverlayItem::StepBadge {
+            cx,
+            cy,
+            number,
+            radius,
+            bg,
+            fg,
+        } => OverlayItem::StepBadge {
+            cx: cx + ox,
+            cy: cy + oy,
+            number,
+            radius,
+            bg,
+            fg,
+        },
+        OverlayItem::Label {
+            x,
+            y,
+            text,
+            fg,
+            bg,
+            font_size,
+        } => OverlayItem::Label {
+            x: x + ox,
+            y: y + oy,
+            text,
+            fg,
+            bg,
+            font_size,
+        },
+        OverlayItem::Card {
+            x,
+            y,
+            w,
+            h,
+            title,
+            body,
+            bg,
+            border,
+            fg,
+        } => OverlayItem::Card {
+            x: x + ox,
+            y: y + oy,
+            w,
+            h,
+            title,
+            body,
+            bg,
+            border,
+            fg,
+        },
+        OverlayItem::Pointer {
+            x,
+            y,
+            radius,
+            color,
+        } => OverlayItem::Pointer {
+            x: x + ox,
+            y: y + oy,
+            radius,
+            color,
+        },
+        OverlayItem::StatusPill {
+            x,
+            y,
+            w,
+            h,
+            title,
+            subtitle,
+            dot_color,
+            border_color,
+            mic_level,
+        } => OverlayItem::StatusPill {
+            x: x + ox,
+            y: y + oy,
+            w,
+            h,
+            title,
+            subtitle,
+            dot_color,
+            border_color,
+            mic_level,
+        },
+        OverlayItem::DropPointer {
+            x,
+            y,
+            color,
+            scale,
+            angle_deg,
+            opacity,
+            pulse,
+            glow,
+        } => OverlayItem::DropPointer {
+            x: x + ox,
+            y: y + oy,
+            color,
+            scale,
+            angle_deg,
+            opacity,
+            pulse,
+            glow,
+        },
+        OverlayItem::Ripple {
+            x,
+            y,
+            radius,
+            stroke_width,
+            color,
+        } => OverlayItem::Ripple {
+            x: x + ox,
+            y: y + oy,
+            radius,
+            stroke_width,
+            color,
+        },
+        OverlayItem::TrailDot {
+            x,
+            y,
+            radius,
+            color,
+        } => OverlayItem::TrailDot {
+            x: x + ox,
+            y: y + oy,
+            radius,
+            color,
+        },
+        OverlayItem::TrailRibbon { points, color } => OverlayItem::TrailRibbon {
+            points: points
+                .into_iter()
+                .map(|(x, y, k)| (x + ox, y + oy, k))
+                .collect(),
+            color,
+        },
+        OverlayItem::SpeechBubble {
+            x,
+            y,
+            w,
+            h,
+            text,
+            tail_left,
+            tail_y,
+            bg,
+            border,
+            fg,
+            accent,
+            show_cursor,
+            opacity,
+        } => OverlayItem::SpeechBubble {
+            x: x + ox,
+            y: y + oy,
+            w,
+            h,
+            text,
+            tail_left,
+            tail_y: tail_y + oy,
+            bg,
+            border,
+            fg,
+            accent,
+            show_cursor,
+            opacity,
+        },
     }
-    let lines = lines.clamp(1, 5);
-    let w = (longest_line as f32 * char_w + BUBBLE_PAD_X * 2.0 + 10.0)
-        .clamp(92.0, BUBBLE_MAX_W);
-    let h = lines as f32 * BUBBLE_LINE_H + BUBBLE_PAD_Y * 2.0;
-    (w, h)
 }
 
-fn lerp_color(a: OverlayColor, b: OverlayColor, t: f32) -> OverlayColor {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
-    OverlayColor::rgba(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.a, b.a))
+/// The overlay spans the desktop. Park on the requested display, but follow
+/// virtual pointer events onto the monitor that actually contains their target.
+fn monitor_for_point(point: (f32, f32), fallback: VirtualBounds) -> VirtualBounds {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint};
+        let (x, y) = point;
+        if !(fallback.x as f32..(fallback.x + fallback.width) as f32).contains(&x)
+            || !(fallback.y as f32..(fallback.y + fallback.height) as f32).contains(&y)
+        {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: local output buffer and a monitor handle from the same point lookup.
+            unsafe {
+                let mon = MonitorFromPoint(
+                    POINT {
+                        x: x as i32,
+                        y: y as i32,
+                    },
+                    MONITOR_DEFAULTTONULL,
+                );
+                if !mon.is_invalid() && GetMonitorInfoW(mon, &mut info).as_bool() {
+                    let r = info.rcMonitor;
+                    return VirtualBounds {
+                        x: r.left,
+                        y: r.top,
+                        width: r.right - r.left,
+                        height: r.bottom - r.top,
+                    };
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = point;
+    fallback
+}
+
+fn place_tag(
+    bounds: VirtualBounds,
+    monitor: VirtualBounds,
+    point: Option<(f32, f32)>,
+    icon: TagIcon,
+    label: &str,
+    detail: &str,
+) -> [OverlayItem; 2] {
+    let (ox, oy) = virtual_to_canvas(monitor.x as f32, monitor.y as f32, bounds);
+    let (w, h) = (monitor.width as f32, monitor.height as f32);
+    let (px, py) = point.map_or((w - 24.0, 68.0), |(x, y)| virtual_to_canvas(x, y, monitor));
+    let (px, py) = (px.clamp(0.0, w - 1.0), py.clamp(0.0, h - 1.0));
+    // Keep the hotspot clear. Rotate the entire drop around its tip so the
+    // bulb and the tag stay on the same side, including at bottom corners.
+    let gap = 39.0;
+    let margin = 10.0;
+    let room = (px.max(w - px) - gap - margin).clamp(1.0, 420.0);
+    let mut tag = TargetTag::new(icon, label, detail, room, (h - 2.0 * margin).max(1.0));
+    let right = point.is_some() && (px + gap + tag.w + margin <= w || px < w * 0.5);
+    let down = py + 34.0 <= h;
+    let (sx, sy) = (if right { 1.0 } else { -1.0 }, if down { 1.0 } else { -1.0 });
+    let angle_deg = match (right, down) {
+        (true, true) => 0.0,
+        (false, true) => 90.0,
+        (true, false) => -90.0,
+        (false, false) => 180.0,
+    };
+    let cx = ox + px;
+    let cy = oy + py;
+    let bulb_y = cy + sy * 17.0;
+    let left = if right { px + gap } else { px - gap - tag.w };
+    let top = if point.is_none() { py } else { bulb_y - oy - tag.h * 0.5 };
+    let fit = |pos: f32, space: f32| {
+        let inset = margin.min(space * 0.5);
+        pos.clamp(inset, space - inset)
+    };
+    tag.x = ox + fit(left, w - tag.w);
+    tag.y = oy + fit(top, h - tag.h);
+    tag.tail_left = right;
+    let inset = 14.0_f32.min(tag.h * 0.5);
+    tag.tail_y = bulb_y.clamp(tag.y + inset, tag.y + tag.h - inset);
+    [
+        OverlayItem::DropPointer {
+            x: cx + sx * 4.0,
+            y: cy + sy * 4.0,
+            color: CANOPY,
+            scale: 1.0,
+            angle_deg,
+            opacity: 1.0,
+            pulse: 0.0,
+            glow: 0.0,
+        },
+        OverlayItem::TargetTag(tag),
+    ]
 }
 
 impl LiveState {
-    fn ensure_drop_home(&mut self, target: VirtualBounds) {
-        if !self.drop_initialized {
-            self.drop_pos = (
-                target.x as f32 + target.width as f32 * 0.5,
-                target.y as f32 + target.height as f32 * 0.44,
-            );
-            self.drop_initialized = true;
-        }
-    }
-
-    fn fly_to(&mut self, x: f32, y: f32, click: bool, now: Instant) {
-        let from = self.drop_pos;
-        let to = (x, y);
-        let dx = to.0 - from.0;
-        let dy = to.1 - from.1;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < 4.0 {
-            self.drop_pos = to;
-            self.flight = None;
-            if click {
-                self.ripples.push(RippleAnim {
-                    x,
-                    y,
-                    born: now,
-                    kind: RippleKind::Click,
-                });
-            }
-            return;
-        }
-        let duration_s = (dist / 900.0).clamp(0.35, 1.0);
-        let ctrl = upward_arc_control(from, to);
-        self.flight = Some(FlightAnim {
-            from,
-            to,
-            ctrl,
-            start: now,
-            duration_s,
-            ripple_on_arrive: click,
-        });
-        self.last_state_change = now;
+    fn finish(&mut self, state: VoiceState) {
+        self.voice = state;
+        self.running = false;
+        self.focus = None;
     }
 
     fn apply_at(&mut self, cmd: LiveCmd, now: Instant) -> bool {
         let target = self.default_target;
-        self.ensure_drop_home(target);
-
+        // A sleeping listener can still forward background transcripts and
+        // late worker replies. Only a wake/listen event may restore the UI.
+        if self.voice == VoiceState::Asleep
+            && !matches!(
+                cmd,
+                LiveCmd::State {
+                    state: VoiceState::Awake,
+                    text: None
+                } | LiveCmd::State {
+                    state: VoiceState::Listening,
+                    ..
+                } | LiveCmd::Quit
+            )
+        {
+            return false;
+        }
         match cmd {
             LiveCmd::State { state, text } => {
-                let prev = self.voice.clone();
-                let next_sub = text.clone().unwrap_or_else(|| default_subtitle(&state));
-                if prev != state {
-                    self.last_state_change = now;
+                let text = text.as_deref().unwrap_or_default();
+                match state {
+                    VoiceState::Asleep => {
+                        *self = Self::new(target, now);
+                        self.voice = VoiceState::Asleep;
+                    }
+                    VoiceState::Heard if text.eq_ignore_ascii_case("failed") => self.finish(VoiceState::Failed),
+                    VoiceState::Awake if text.eq_ignore_ascii_case("done") => self.finish(VoiceState::Done),
+                    VoiceState::Awake if text.eq_ignore_ascii_case("cancelled") => {
+                        self.response = None;
+                        self.finish(VoiceState::Cancelled);
+                    }
+                    VoiceState::Awake if text.eq_ignore_ascii_case("unverified") => self.finish(VoiceState::Unverified),
+                    // An approval reply is captured by the voice bridge. Keep the
+                    // prompt at its target until the matching clear or expiry.
+                    VoiceState::Heard | VoiceState::Listening if self.confirm.is_some() => {}
+                    VoiceState::Heard => {
+                        // The remainder is a user transcript, never presentation text.
+                        self.running = text.starts_with("running:");
+                        self.voice = VoiceState::Heard;
+                        self.focus = None;
+                        self.response = None;
+                    }
+                    // VAD returns to awake after each utterance, even during execution.
+                    VoiceState::Awake if self.running || self.confirm.is_some() => {}
+                    VoiceState::Listening => {
+                        self.response = None;
+                        self.finish(state);
+                    }
+                    _ => self.finish(state),
                 }
-                self.subtitle = next_sub.clone();
-                self.voice = state.clone();
-
-                match (&state, text.as_deref()) {
-                    (VoiceState::Heard, Some(t)) if t.eq_ignore_ascii_case("failed") => {
-                        self.shake_start = Some(now);
-                        self.drop_color = CUTAWAY;
-                        self.bubble = Some(make_bubble("Couldn't finish that.".into(), false, now));
-                    }
-                    (VoiceState::Heard, Some(t)) if t.to_ascii_lowercase().starts_with("running:") => {
-                        let clean = t[8..].trim();
-                        if !clean.is_empty() {
-                            self.bubble = Some(make_bubble(clean.to_string(), true, now));
-                        }
-                    }
-                    (VoiceState::Heard, Some(t)) => {
-                        self.bubble = Some(make_bubble(t.to_string(), true, now));
-                    }
-                    (VoiceState::Awake, Some(t)) if t.eq_ignore_ascii_case("done") => {
-                        self.drop_color = LANDED;
-                        self.ripples.push(RippleAnim {
-                            x: self.drop_pos.0,
-                            y: self.drop_pos.1,
-                            born: now,
-                            kind: RippleKind::Done,
-                        });
-                        let cx = target.x as f32 + target.width as f32 * 0.5;
-                        let cy = target.y as f32 + target.height as f32 * 0.44;
-                        self.fly_to(cx, cy, false, now);
-                    }
-                    (VoiceState::Awake, _) => {
-                        self.drop_color = CANOPY;
-                    }
-                    (VoiceState::Listening, _) => {
-                        self.drop_color = CANOPY;
-                    }
-                    (VoiceState::Asleep, _) => {
-                        self.flight = None;
-                        self.drop_color = CANOPY;
-                    }
-                    _ => {}
+            }
+            LiveCmd::Monitor(bounds) => {
+                if bounds != target {
+                    // Local guide coordinates belong to the old capture monitor.
+                    self.draw_state.clear();
+                    self.focus = None;
+                    self.shape = ActiveShape::None;
+                    self.default_target = bounds;
                 }
-                false
             }
-            LiveCmd::Level(level) => {
-                self.mic_level = level.clamp(0.0, 1.0);
-                false
-            }
+            LiveCmd::Level(_) => {} // Accepted for compatibility. No idle mic animation.
             LiveCmd::Show(shape) => {
                 self.shape = shape;
-                if shape != ActiveShape::None {
+                if shape == ActiveShape::None {
+                    self.draw_state.clear();
+                    self.focus = None;
+                } else {
                     let cx = target.x as f32 + target.width as f32 * 0.5;
                     let cy = target.y as f32 + target.height as f32 * 0.5;
-                    let goal = match shape {
+                    let point = match shape {
                         ActiveShape::Circle => (cx + 68.0, cy - 68.0),
                         ActiveShape::Box => (cx + 120.0, cy - 70.0),
                         ActiveShape::Arrow => (cx + 10.0, cy - 10.0),
                         ActiveShape::Highlight => (cx + 140.0, cy - 20.0),
-                        ActiveShape::None => (cx, cy),
+                        ActiveShape::None => unreachable!(),
                     };
-                    self.drop_color = CANOPY;
-                    self.fly_to(goal.0, goal.1, true, now);
+                    self.focus = Some(Focus {
+                        point,
+                        action: "Look here".into(),
+                        guide_seq: None,
+                    });
                 }
-                false
             }
-            LiveCmd::Pointer { x, y, click } => {
-                self.drop_color = CANOPY;
-                self.fly_to(x, y, click, now);
-                false
+            LiveCmd::Pointer { x, y, action } => {
+                self.focus = Some(Focus {
+                    point: (x, y),
+                    action,
+                    guide_seq: None,
+                });
             }
             LiveCmd::Say(text) => {
-                self.drop_color = CANOPY;
-                self.bubble = Some(make_bubble(text, false, now));
-                self.last_state_change = now;
-                false
+                let seconds = (text.chars().count() as f32 / 14.0 + 1.5).clamp(4.0, 45.0);
+                self.response = Some((text, now + Duration::from_secs_f32(seconds)));
             }
-            LiveCmd::Done => {
-                self.drop_color = LANDED;
-                self.ripples.push(RippleAnim {
-                    x: self.drop_pos.0,
-                    y: self.drop_pos.1,
-                    born: now,
-                    kind: RippleKind::Done,
+            LiveCmd::Draw(cmd) => {
+                if let Err(e) = self.draw_state.apply_at(&default_draw_color(&cmd), now) {
+                    eprintln!("freefall-overlay-live: DRAW failed: {e}");
+                } else if let Some((x, y)) = draw_focus_point(&cmd.shape) {
+                    let label = match &cmd.shape {
+                        DrawShape::Circle { label, .. }
+                        | DrawShape::Box { label, .. }
+                        | DrawShape::Ellipse { label, .. }
+                        | DrawShape::Arrow { label, .. }
+                        | DrawShape::Step { label, .. } => label.as_deref(),
+                        _ => None,
+                    };
+                    self.focus = Some(Focus {
+                        point: (target.x as f32 + x, target.y as f32 + y),
+                        action: label.filter(|s| !s.is_empty()).unwrap_or("Look here").into(),
+                        guide_seq: self.draw_state.entries().iter().map(|entry| entry.seq).max(),
+                    });
+                }
+                self.clear_missing_guide();
+            }
+            LiveCmd::DrawClear => {
+                self.draw_state.clear();
+                self.clear_missing_guide();
+            }
+            LiveCmd::Confirm { id, duration, summary } => {
+                self.confirm = Some(ConfirmState {
+                    id,
+                    summary,
+                    started_at: now,
+                    duration,
                 });
-                false
             }
-            LiveCmd::Fail => {
-                self.drop_color = CUTAWAY;
-                self.shake_start = Some(now);
-                false
-            }
-            LiveCmd::Quit => true,
-        }
-    }
-
-    fn want_drop_visible(&self) -> bool {
-        self.voice != VoiceState::Asleep
-            || self.flight.is_some()
-            || !self.ripples.is_empty()
-            || self.bubble.is_some()
-            || self.shake_start.is_some()
-            || self.shape != ActiveShape::None
-    }
-
-    fn tick(&mut self, now: Instant) -> bool {
-        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().clamp(0.0, 0.1);
-        self.last_tick = now;
-        let mut dirty = false;
-
-        // Smooth mic level (40 ms attack, 180 ms release).
-        let target_mic = if self.voice == VoiceState::Asleep {
-            0.0
-        } else {
-            self.mic_level
-        };
-        let tau = if target_mic > self.smooth_mic { 0.04 } else { 0.18 };
-        let alpha = (dt / tau).clamp(0.0, 1.0);
-        let next_mic = self.smooth_mic + (target_mic - self.smooth_mic) * alpha;
-        if (next_mic - self.smooth_mic).abs() > 0.005 {
-            self.smooth_mic = next_mic;
-            dirty = true;
-        } else if target_mic == 0.0 && self.smooth_mic != 0.0 {
-            self.smooth_mic = 0.0;
-            dirty = true;
-        }
-
-        // Smooth drop opacity fade-in/out.
-        let want_op = if self.want_drop_visible() { 1.0 } else { 0.0 };
-        if (self.drop_opacity - want_op).abs() > 0.005 {
-            let step = dt / DROP_FADE_S;
-            if self.drop_opacity < want_op {
-                self.drop_opacity = (self.drop_opacity + step).min(1.0);
-            } else {
-                self.drop_opacity = (self.drop_opacity - step).max(0.0);
-            }
-            dirty = true;
-        } else if self.drop_opacity != want_op {
-            self.drop_opacity = want_op;
-            dirty = true;
-        }
-
-        // Advance Bezier flight animation + emit trail samples.
-        let mut finished_flight: Option<(f32, f32, bool)> = None;
-        if let Some(fl) = &self.flight {
-            let elapsed = now.saturating_duration_since(fl.start).as_secs_f32();
-            let raw_t = (elapsed / fl.duration_s).clamp(0.0, 1.0);
-            let u = ease_in_out_cubic(raw_t);
-            let pos = quad_bezier(fl.from, fl.ctrl, fl.to, u);
-            let (tx, ty) = quad_bezier_tangent(fl.from, fl.ctrl, fl.to, u);
-            let arc_w = (std::f32::consts::PI * u).sin();
-            let angle = (ty.atan2(tx).to_degrees() + 135.0).clamp(-40.0, 40.0) * arc_w;
-            let scale = 1.0 + 0.12 * arc_w;
-
-            self.drop_pos = pos;
-            self.drop_angle_deg = angle;
-            self.drop_scale = scale;
-            dirty = true;
-
-            if now.saturating_duration_since(self.last_trail).as_secs_f32() >= TRAIL_STEP_S {
-                self.last_trail = now;
-                self.trail.push(TrailSample {
-                    x: pos.0,
-                    y: pos.1,
-                    born: now,
-                });
-                if self.trail.len() > MAX_TRAIL_DOTS {
-                    let overflow = self.trail.len() - MAX_TRAIL_DOTS;
-                    self.trail.drain(0..overflow);
+            LiveCmd::ConfirmClear(filter) => {
+                if filter.is_none_or(|id| self.confirm.as_ref().is_some_and(|c| c.id == id)) {
+                    self.confirm = None;
                 }
             }
-
-            if raw_t >= 1.0 {
-                finished_flight = Some((fl.to.0, fl.to.1, fl.ripple_on_arrive));
-            }
-        } else {
-            if self.drop_angle_deg.abs() > 0.1 {
-                self.drop_angle_deg *= 0.8;
-                dirty = true;
-            } else {
-                self.drop_angle_deg = 0.0;
-            }
-            if (self.drop_scale - 1.0).abs() > 0.005 {
-                self.drop_scale = 1.0;
-                dirty = true;
-            }
-        }
-
-        if let Some((fx, fy, click)) = finished_flight {
-            self.drop_pos = (fx, fy);
-            self.drop_angle_deg = 0.0;
-            self.drop_scale = 1.0;
-            self.flight = None;
-            if click {
-                self.ripples.push(RippleAnim {
-                    x: fx,
-                    y: fy,
-                    born: now,
-                    kind: RippleKind::Click,
-                });
-            }
-        }
-
-        // Expire old trail dots.
-        let trail_before = self.trail.len();
-        self.trail
-            .retain(|d| now.saturating_duration_since(d.born).as_secs_f32() < TRAIL_LIFE_S);
-        if self.trail.len() != trail_before || !self.trail.is_empty() {
-            dirty = true;
-        }
-
-        // Expire old ripples.
-        let rip_before = self.ripples.len();
-        self.ripples
-            .retain(|r| now.saturating_duration_since(r.born).as_secs_f32() < RIPPLE_LIFE_S);
-        if self.ripples.len() != rip_before || !self.ripples.is_empty() {
-            dirty = true;
-        }
-
-        // Expire error shake.
-        if let Some(ss) = self.shake_start {
-            if now.saturating_duration_since(ss).as_secs_f32() >= SHAKE_LIFE_S {
-                self.shake_start = None;
-                self.drop_color = CANOPY;
-            }
-            dirty = true;
-        }
-
-        // Gently transition drop color back toward canopy after done burst settles.
-        if self.drop_color != CANOPY && self.shake_start.is_none() && self.ripples.is_empty() {
-            let next = lerp_color(self.drop_color, CANOPY, (dt * 4.0).clamp(0.0, 1.0));
-            if next != self.drop_color {
-                self.drop_color = next;
-                dirty = true;
-            }
-        }
-
-        // Advance / auto-dismiss speech bubble.
-        if let Some(b) = &self.bubble {
-            let elapsed = now.saturating_duration_since(b.born).as_secs_f32();
-            if elapsed >= b.hold_until_s + BUBBLE_FADE_S {
-                self.bubble = None;
-            }
-            dirty = true;
-        }
-
-        // Gentle idle breath animation while awake & visible.
-        if self.drop_opacity > 0.05 && self.flight.is_none() {
-            let idle_s = now.saturating_duration_since(self.last_state_change).as_secs_f32();
-            if idle_s >= 2.0 {
-                dirty = true;
-            }
-        }
-
-        dirty
-    }
-
-    fn is_animating(&self, now: Instant) -> bool {
-        if self.flight.is_some()
-            || !self.trail.is_empty()
-            || !self.ripples.is_empty()
-            || self.shake_start.is_some()
-            || self.bubble.is_some()
-            || self.smooth_mic > 0.01
-        {
-            return true;
-        }
-        let want_op = if self.want_drop_visible() { 1.0 } else { 0.0 };
-        if (self.drop_opacity - want_op).abs() > 0.005 {
-            return true;
-        }
-        if self.drop_color != CANOPY {
-            return true;
-        }
-        // Subtle idle breath runs at lower cadence when awake.
-        if self.drop_opacity > 0.05 {
-            let idle_s = now.saturating_duration_since(self.last_state_change).as_secs_f32();
-            return idle_s >= 2.0;
+            LiveCmd::Usage(text) => self.usage_text = text,
+            LiveCmd::Done => self.finish(VoiceState::Done),
+            LiveCmd::Fail => self.finish(VoiceState::Failed),
+            LiveCmd::Quit => return true,
         }
         false
     }
 
-    fn pill_style(&self) -> (String, OverlayColor, OverlayColor) {
-        match &self.voice {
-            VoiceState::Asleep => (
-                "Asleep".into(),
-                OverlayColor::rgb(148, 163, 184),
-                OverlayColor::rgba(148, 163, 184, 150),
-            ),
-            VoiceState::Awake => (
-                "Awake".into(),
-                LANDED,
-                OverlayColor::rgba(LANDED.r, LANDED.g, LANDED.b, 200),
-            ),
-            VoiceState::Listening => (
-                "Listening".into(),
-                SKY,
-                OverlayColor::rgba(SKY.r, SKY.g, SKY.b, 210),
-            ),
-            VoiceState::Heard => (
-                "Heard".into(),
-                HOLD,
-                OverlayColor::rgba(HOLD.r, HOLD.g, HOLD.b, 210),
-            ),
-            VoiceState::Other(name) => (
-                capitalize(name),
-                OverlayColor::rgb(167, 139, 250),
-                OverlayColor::rgba(167, 139, 250, 190),
-            ),
+    fn clear_missing_guide(&mut self) {
+        if let Some(seq) = self.focus.as_ref().and_then(|f| f.guide_seq)
+            && !self.draw_state.entries().iter().any(|e| e.seq == seq)
+        {
+            self.focus = None;
         }
     }
 
-    fn build_snapshot(&self, bounds: VirtualBounds, target: VirtualBounds) -> OverlaySnapshot {
-        self.build_snapshot_at(bounds, target, Instant::now())
+    fn next_timeout(&self, now: Instant) -> Duration {
+        let mut timeout = Duration::from_millis(500);
+        if let Some(c) = &self.confirm {
+            let remaining = c.remaining(now);
+            let nanos = remaining.subsec_nanos();
+            timeout = timeout.min(if nanos == 0 {
+                remaining
+            } else {
+                Duration::from_nanos(nanos.into())
+            });
+        }
+        self.draw_state
+            .entries()
+            .iter()
+            .filter_map(|e| e.expires_at)
+            .chain(self.response.as_ref().map(|(_, until)| *until))
+            .fold(timeout, |t, expiry| t.min(expiry.saturating_duration_since(now)))
     }
 
-    fn build_snapshot_at(&self, bounds: VirtualBounds, target: VirtualBounds, now: Instant) -> OverlaySnapshot {
+    fn tick(&mut self, now: Instant) -> bool {
+        let mut dirty = self.draw_state.expire(now) > 0;
+        self.clear_missing_guide();
+        if self.response.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.response = None;
+            dirty = true;
+        }
+        if let Some(c) = &self.confirm {
+            dirty |= c.remaining_secs_ceil(now) != c.remaining_secs_ceil(self.last_tick);
+            if c.is_expired(now) {
+                self.confirm = None;
+                dirty = true;
+            }
+        }
+        self.last_tick = now;
+        dirty
+    }
+
+    fn companion(&self, bounds: VirtualBounds, target: VirtualBounds, now: Instant) -> Option<[OverlayItem; 2]> {
+        let point = self.focus.as_ref().map(|f| f.point);
+        let monitor = point.map_or(target, |p| monitor_for_point(p, target));
+        if let Some(c) = self.confirm.as_ref().filter(|c| !c.is_expired(now)) {
+            let prompt = format!("Say “allow” or “cancel”  ·  Cancels in {}s", c.remaining_secs_ceil(now));
+            return Some(place_tag(bounds, monitor, point, TagIcon::Shield, &c.summary, &prompt));
+        }
+        let say = self
+            .response
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(s, _)| s.as_str());
+        let (icon, label) = if let Some(f) = &self.focus {
+            (TagIcon::Action, f.action.as_str())
+        } else {
+            match self.voice {
+                VoiceState::Idle if say.is_none() => return None,
+                VoiceState::Asleep => return None,
+                VoiceState::Idle | VoiceState::Awake => (TagIcon::Ready, "Ready"),
+                VoiceState::Listening => (TagIcon::Mic, "Listening"),
+                VoiceState::Heard => (TagIcon::Thinking, "Thinking"),
+                VoiceState::Done => (TagIcon::Done, "Done"),
+                VoiceState::Failed => (TagIcon::Error, "Couldn't finish"),
+                VoiceState::Cancelled => (TagIcon::Cancelled, "Cancelled"),
+                VoiceState::Unverified => (TagIcon::Error, "Couldn't verify"),
+            }
+        };
+        let mut detail = String::new();
+        let (icon, label) = match (icon, say) {
+            (TagIcon::Ready | TagIcon::Thinking, Some(text)) => (TagIcon::Speech, text),
+            (_, Some(text)) => {
+                detail.push_str(text);
+                (icon, label)
+            }
+            _ => (icon, label),
+        };
+        if let Some(usage) = &self.usage_text {
+            if !detail.is_empty() {
+                detail.push_str("  ·  ");
+            }
+            detail.push_str(usage);
+        }
+        Some(place_tag(bounds, monitor, point, icon, label, &detail))
+    }
+
+    fn build_snapshot_at(&self, bounds: VirtualBounds, now: Instant) -> OverlaySnapshot {
+        let target = self.default_target;
         let (ox, oy) = virtual_to_canvas(target.x as f32, target.y as f32, bounds);
         let cx = ox + target.width as f32 * 0.5;
         let cy = oy + target.height as f32 * 0.5;
-
-        let pill_w = if self.subtitle.chars().count() > 24 { 340.0 } else { 312.0 };
-        let pill_h = if self.subtitle.chars().count() > 24 { 52.0 } else { 46.0 };
-        let (title, dot_color, border_color) = self.pill_style();
-
-        let mut items = Vec::with_capacity(20);
-        items.push(OverlayItem::StatusPill {
-            x: cx - pill_w * 0.5,
-            y: oy + 24.0,
-            w: pill_w,
-            h: pill_h,
-            title,
-            subtitle: self.subtitle.clone(),
-            dot_color,
-            border_color,
-            mic_level: self.smooth_mic,
-        });
+        let mut items: Vec<_> = draw_bridge::snapshot_from_state_at(&self.draw_state, now)
+            .items
+            .into_iter()
+            .map(|item| offset_overlay_item(item, ox, oy))
+            .collect();
 
         match self.shape {
             ActiveShape::None => {}
@@ -795,208 +1011,10 @@ impl LiveState {
             }),
         }
 
-        // Tapered luminous comet ribbon behind The Drop during flight.
-        if self.trail.len() >= 2 {
-            let mut ribbon_pts = Vec::with_capacity(self.trail.len());
-            for sample in &self.trail {
-                let age = now.saturating_duration_since(sample.born).as_secs_f32();
-                if age >= TRAIL_LIFE_S {
-                    continue;
-                }
-                let k = (1.0 - age / TRAIL_LIFE_S).clamp(0.0, 1.0) * self.drop_opacity;
-                let (tx, ty) = virtual_to_canvas(sample.x, sample.y, bounds);
-                ribbon_pts.push((tx + 13.0, ty + 13.0, k));
-            }
-            if ribbon_pts.len() >= 2 {
-                items.push(OverlayItem::TrailRibbon {
-                    points: ribbon_pts,
-                    color: self.drop_color,
-                });
-            }
+        if let Some(companion) = self.companion(bounds, target, now) {
+            items.extend(companion);
         }
-
-        // Dual shockwave click ripples and done bursts.
-        for r in &self.ripples {
-            let age = now.saturating_duration_since(r.born).as_secs_f32();
-            if age >= RIPPLE_LIFE_S {
-                continue;
-            }
-            let p = (age / RIPPLE_LIFE_S).clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - p).powi(3);
-            let (rx, ry) = virtual_to_canvas(r.x, r.y, bounds);
-            match r.kind {
-                RippleKind::Click => {
-                    // Crisp inner ring
-                    items.push(OverlayItem::Ripple {
-                        x: rx,
-                        y: ry,
-                        radius: 5.0 + (26.0 - 5.0) * ease,
-                        stroke_width: 2.2 - 1.4 * p,
-                        color: OverlayColor::rgba(
-                            CANOPY_HI.r,
-                            CANOPY_HI.g,
-                            CANOPY_HI.b,
-                            (220.0 * (1.0 - p)).round() as u8,
-                        ),
-                    });
-                    // Wide outer bloom ring
-                    items.push(OverlayItem::Ripple {
-                        x: rx,
-                        y: ry,
-                        radius: 8.0 + (44.0 - 8.0) * ease,
-                        stroke_width: 4.5 - 3.0 * p,
-                        color: OverlayColor::rgba(
-                            CANOPY.r,
-                            CANOPY.g,
-                            CANOPY.b,
-                            (95.0 * (1.0 - p)).round() as u8,
-                        ),
-                    });
-                }
-                RippleKind::Done => {
-                    items.push(OverlayItem::Ripple {
-                        x: rx,
-                        y: ry,
-                        radius: 8.0 + (36.0 - 8.0) * ease,
-                        stroke_width: 2.6 - 1.7 * p,
-                        color: OverlayColor::rgba(
-                            LANDED.r,
-                            LANDED.g,
-                            LANDED.b,
-                            (210.0 * (1.0 - p)).round() as u8,
-                        ),
-                    });
-                    items.push(OverlayItem::Ripple {
-                        x: rx,
-                        y: ry,
-                        radius: 12.0 + (58.0 - 12.0) * ease,
-                        stroke_width: 5.0 - 3.5 * p,
-                        color: OverlayColor::rgba(
-                            LANDED.r,
-                            LANDED.g,
-                            LANDED.b,
-                            (105.0 * (1.0 - p)).round() as u8,
-                        ),
-                    });
-                }
-            }
-        }
-
-        // Compute shake & idle breath offset for The Drop.
-        let mut shake_x = 0.0;
-        if let Some(ss) = self.shake_start {
-            let t = now.saturating_duration_since(ss).as_secs_f32();
-            if t < SHAKE_LIFE_S {
-                let p = t / SHAKE_LIFE_S;
-                shake_x = 6.0 * (p * 3.0 * std::f32::consts::TAU).sin() * (1.0 - p);
-            }
-        }
-
-        let mut breath_scale = 1.0;
-        let mut breath_y = 0.0;
-        if self.flight.is_none() && self.drop_opacity > 0.05 {
-            let idle_s = now.saturating_duration_since(self.last_state_change).as_secs_f32();
-            if idle_s >= 2.0 {
-                let phase = ((idle_s - 2.0) / 3.6) * std::f32::consts::TAU;
-                let wave = phase.sin();
-                breath_scale = 1.0 + 0.035 * wave;
-                breath_y = -1.8 * wave;
-            }
-        }
-
-        let (dx, dy) = virtual_to_canvas(self.drop_pos.0 + shake_x, self.drop_pos.1 + breath_y, bounds);
-        let bulb_cx = dx + 13.0 * self.drop_scale;
-        let bulb_cy = dy + 13.0 * self.drop_scale;
-
-        if self.drop_opacity > 0.01 {
-            let pulse = if matches!(self.voice, VoiceState::Listening | VoiceState::Awake) {
-                self.smooth_mic.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let glow = if self.flight.is_some() { 0.85 } else { 0.45 + 0.35 * pulse };
-            items.push(OverlayItem::DropPointer {
-                x: dx,
-                y: dy,
-                color: self.drop_color,
-                scale: self.drop_scale * breath_scale,
-                angle_deg: self.drop_angle_deg,
-                opacity: self.drop_opacity,
-                pulse,
-                glow,
-            });
-        }
-
-        // Floating SpeechBubble anchored beside The Drop's bulb (auto-flips left near right edge).
-        if let Some(b) = &self.bubble {
-            let elapsed = now.saturating_duration_since(b.born).as_secs_f32();
-            let opacity = if elapsed <= b.hold_until_s {
-                1.0
-            } else {
-                1.0 - ((elapsed - b.hold_until_s) / BUBBLE_FADE_S).clamp(0.0, 1.0)
-            };
-            if opacity > 0.01 {
-                let chars_total = b.text.chars().count();
-                let visible_chars = if b.type_duration_s <= 0.001 {
-                    chars_total
-                } else {
-                    let frac = (elapsed / b.type_duration_s).clamp(0.0, 1.0);
-                    ((chars_total as f32 * frac).ceil() as usize).clamp(1, chars_total)
-                };
-                let shown: String = b.text.chars().take(visible_chars).collect();
-                let (bw, bh) = estimate_bubble_size(&b.text);
-                let target_right = ox + target.width as f32 - 16.0;
-                let tail_gap = 24.0;
-                let tail_left = bulb_cx + tail_gap + bw <= target_right;
-                let bx = if tail_left {
-                    bulb_cx + tail_gap
-                } else {
-                    (bulb_cx - tail_gap - bw).max(ox + 16.0)
-                };
-                let float_y = -5.0 * (1.0 - opacity);
-                let by = (bulb_cy - bh * 0.5 + float_y)
-                    .clamp(oy + 96.0, oy + target.height as f32 - bh - 16.0);
-                let blink_on = ((elapsed * 2.0) as u32) % 2 == 0;
-                let show_cursor = (visible_chars < chars_total) || (b.is_heard && opacity > 0.9 && blink_on);
-                let fg = if b.is_heard { BUBBLE_FG_HEARD } else { BUBBLE_FG };
-
-                items.push(OverlayItem::SpeechBubble {
-                    x: bx,
-                    y: by,
-                    w: bw,
-                    h: bh,
-                    text: shown,
-                    tail_left,
-                    tail_y: bulb_cy + float_y,
-                    bg: BUBBLE_BG,
-                    border: BUBBLE_BORDER,
-                    fg,
-                    accent: CANOPY,
-                    show_cursor,
-                    opacity,
-                });
-            }
-        }
-
         OverlaySnapshot { items }
-    }
-}
-
-fn default_subtitle(state: &VoiceState) -> String {
-    match state {
-        VoiceState::Asleep => "say \"hey pip\"".into(),
-        VoiceState::Awake => "ready for command".into(),
-        VoiceState::Listening => "listening...".into(),
-        VoiceState::Heard => "processing...".into(),
-        VoiceState::Other(_) => String::new(),
-    }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => "Status".into(),
     }
 }
 
@@ -1034,14 +1052,19 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 println!("Usage: freefall-overlay-live [--dry-run] [--display <N>]");
-                println!("  --display <N>  Anchor StatusPill, Drop, and shapes to 1-indexed monitor N (default: primary)");
+                println!("  --display <N>  Anchor Pip and Guide drawings to 1-indexed monitor N (default: primary)");
                 println!("Stdin commands:");
                 println!("  STATE asleep|awake|listening|heard [text]");
                 println!("  LEVEL <0..1>");
                 println!("  SHOW circle|box|arrow|highlight|clear");
-                println!("  POINTER <x> <y>");
-                println!("  CLICK <x> <y>");
+                println!("  POINTER <x> <y> [action]");
+                println!("  CLICK <x> <y> [action]");
                 println!("  SAY <text>");
+                println!("  DRAW <x-draw line>");
+                println!("  DRAW_CLEAR");
+                println!("  CONFIRM <id> <seconds> <summary>");
+                println!("  CONFIRM_CLEAR [id]");
+                println!("  USAGE [summary text]");
                 println!("  DONE | FAIL | QUIT");
                 std::process::exit(0);
             }
@@ -1161,6 +1184,18 @@ fn run_dry_run(display: Option<usize>) -> Result<(), String> {
         "SHOW box",
         "SHOW arrow",
         "SHOW highlight",
+        "USAGE 1.2k tok ($0.002)",
+        "DRAW circle 420 300 40 \"Settings\"",
+        "DRAW box 200 220 180 70 @b1 green",
+        "DRAW highlight 520 400 160 60 \"Save\"",
+        "DRAW arrow 120 120 420 300 \"Click\"",
+        "DRAW step 1 360 280 \"Open\"",
+        "DRAW text 100 100 \"Guide Mode\"",
+        "DRAW answer 680 180 \"All set!\"",
+        "CONFIRM act-1 12 Click Delete Repository",
+        "CONFIRM_CLEAR act-1",
+        "DRAW_CLEAR",
+        "USAGE",
         "STATE heard draw a box",
         "DONE",
         "FAIL",
@@ -1171,7 +1206,7 @@ fn run_dry_run(display: Option<usize>) -> Result<(), String> {
 
     let mut now = Instant::now();
     let mut state = LiveState::new(target, now);
-    let initial = state.build_snapshot_at(target, target, now);
+    let initial = state.build_snapshot_at(target, now);
     println!(
         "dry-run: initial scene has {} item(s) on target {target_label} {:?} (no window opened)",
         initial.items.len(),
@@ -1185,13 +1220,11 @@ fn run_dry_run(display: Option<usize>) -> Result<(), String> {
         now += Duration::from_millis(80);
         let should_quit = state.apply_at(cmd, now);
         state.tick(now);
-        let snap = state.build_snapshot_at(target, target, now);
+        let snap = state.build_snapshot_at(target, now);
         println!(
-            "dry-run: cmd={raw:?} -> state={:?} mic={:.2} shape={:?} drop_op={:.2} items={} quit={should_quit}",
+            "dry-run: cmd={raw:?} -> state={:?} shape={:?} items={} quit={should_quit}",
             state.voice,
-            state.mic_level,
             state.shape,
-            state.drop_opacity,
             snap.items.len()
         );
         if should_quit {
@@ -1211,6 +1244,10 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    // The client sends physical pixels, including on mixed-scale desktops.
+    // Set the same DPI awareness before enumerating monitors or creating a window.
+    #[cfg(windows)]
+    freefall_windows::win::init()?;
     if args.dry_run {
         return run_dry_run(args.display);
     }
@@ -1229,7 +1266,7 @@ fn run() -> Result<(), String> {
         let mut overlay = OverlayHandle::spawn()?;
         let bounds = overlay.bounds();
         let mut state = LiveState::new(target, Instant::now());
-        overlay.update(state.build_snapshot(bounds, target));
+        overlay.update(state.build_snapshot_at(bounds, Instant::now()));
         eprintln!(
             "freefall-overlay-live: ready on virtual {:?}, target {target_label} {:?}",
             bounds, target
@@ -1254,46 +1291,21 @@ fn run() -> Result<(), String> {
             })
             .map_err(|e| format!("failed to spawn stdin reader: {e}"))?;
 
-        let mut last_level_draw = Instant::now();
         let mut should_quit = false;
         while !should_quit {
-            let now = Instant::now();
-            let timeout = if state.is_animating(now) {
-                Duration::from_millis(33)
-            } else {
-                Duration::from_millis(500)
-            };
-
+            let timeout = state.next_timeout(Instant::now());
             let mut need_draw = false;
             match rx.recv_timeout(timeout) {
-                Ok(Some(line)) => {
-                    match parse_line(&line) {
-                        Ok(Some(cmd)) => {
-                            let prev_level = state.mic_level;
-                            let is_level = matches!(cmd, LiveCmd::Level(_));
-                            let now_cmd = Instant::now();
-                            if state.apply_at(cmd, now_cmd) {
-                                should_quit = true;
-                                break;
-                            }
-                            if is_level {
-                                if state.voice == VoiceState::Asleep && prev_level == 0.0 {
-                                    state.mic_level = 0.0;
-                                    continue;
-                                }
-                                if (state.mic_level - prev_level).abs() < 0.04
-                                    && last_level_draw.elapsed() < Duration::from_millis(80)
-                                {
-                                    continue;
-                                }
-                                last_level_draw = Instant::now();
-                            }
-                            need_draw = true;
+                Ok(Some(line)) => match parse_line(&line) {
+                    Ok(Some(cmd)) => {
+                        need_draw = !matches!(cmd, LiveCmd::Level(_));
+                        if state.apply_at(cmd, Instant::now()) {
+                            break;
                         }
-                        Ok(None) => {}
-                        Err(e) => eprintln!("freefall-overlay-live: {e}"),
                     }
-                }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("freefall-overlay-live: {e}"),
+                },
                 Ok(None) => break, // EOF on stdin
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -1304,11 +1316,11 @@ fn run() -> Result<(), String> {
                 match msg {
                     Some(line) => match parse_line(&line) {
                         Ok(Some(cmd)) => {
+                            need_draw |= !matches!(cmd, LiveCmd::Level(_));
                             if state.apply_at(cmd, Instant::now()) {
                                 should_quit = true;
                                 break;
                             }
-                            need_draw = true;
                         }
                         Ok(None) => {}
                         Err(e) => eprintln!("freefall-overlay-live: {e}"),
@@ -1328,12 +1340,455 @@ fn run() -> Result<(), String> {
                 need_draw = true;
             }
             if need_draw {
-                overlay.update(state.build_snapshot_at(bounds, target, tick_now));
+                overlay.update(state.build_snapshot_at(bounds, tick_now));
             }
         }
 
         overlay.clear();
         overlay.shutdown();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefall_client_core::draw::DEFAULT_TTL;
+
+    fn test_bounds() -> VirtualBounds {
+        VirtualBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    #[test]
+    fn monitor_event_moves_parked_tag_and_clears_previous_guides() {
+        let now = Instant::now();
+        let mut state = LiveState::new(test_bounds(), now);
+        let desktop = VirtualBounds { x: -1920, width: 3840, ..test_bounds() };
+        for cmd in ["STATE awake", "DRAW circle 300 400 35", "MONITOR -1920 0 1920 1080"] {
+            state.apply_at(parse_line(cmd).unwrap().unwrap(), now);
+        }
+        assert!(state.focus.is_none());
+        assert!(state.draw_state.entries().is_empty());
+        let snap = state.build_snapshot_at(desktop, now);
+        assert!(snap.items.iter().any(|i| matches!(i, OverlayItem::TargetTag(t) if t.x < 1920.0)));
+        for invalid in ["MONITOR 0 0 0 1", "MONITOR 1 2", "MONITOR 0 0 1920 1080 extra"] {
+            assert!(parse_line(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_all_existing_commands() {
+        assert_eq!(
+            parse_line("STATE asleep").unwrap(),
+            Some(LiveCmd::State {
+                state: VoiceState::Asleep,
+                text: None
+            })
+        );
+        assert_eq!(
+            parse_line("STATE listening hello there").unwrap(),
+            Some(LiveCmd::State {
+                state: VoiceState::Listening,
+                text: Some("hello there".into())
+            })
+        );
+        assert_eq!(parse_line("LEVEL 0.5").unwrap(), Some(LiveCmd::Level(0.5)));
+        assert_eq!(
+            parse_line("SHOW circle").unwrap(),
+            Some(LiveCmd::Show(ActiveShape::Circle))
+        );
+        assert_eq!(
+            parse_line("POINTER 12 34").unwrap(),
+            Some(LiveCmd::Pointer {
+                x: 12.0,
+                y: 34.0,
+                action: "Working".into()
+            })
+        );
+        assert_eq!(
+            parse_line("CLICK 56 78").unwrap(),
+            Some(LiveCmd::Pointer {
+                x: 56.0,
+                y: 78.0,
+                action: "Clicking".into()
+            })
+        );
+        assert_eq!(
+            parse_line("SAY hi pip").unwrap(),
+            Some(LiveCmd::Say("hi pip".into()))
+        );
+        assert_eq!(parse_line("DONE").unwrap(), Some(LiveCmd::Done));
+        assert_eq!(parse_line("FAIL").unwrap(), Some(LiveCmd::Fail));
+        assert_eq!(parse_line("QUIT").unwrap(), Some(LiveCmd::Quit));
+    }
+
+    fn send(state: &mut LiveState, cmd: &str, now: Instant) {
+        assert!(!state.apply_at(parse_line(cmd).unwrap().unwrap(), now));
+        state.tick(now);
+    }
+
+    fn tag(state: &LiveState, now: Instant) -> TargetTag {
+        let snapshot = state.build_snapshot_at(test_bounds(), now);
+        let [
+            OverlayItem::DropPointer {
+                color,
+                glow: 0.0,
+                pulse: 0.0,
+                ..
+            },
+            OverlayItem::TargetTag(tag),
+        ] = snapshot.items.as_slice()
+        else {
+            panic!("expected just Pip and one tag, got {:?}", snapshot.items);
+        };
+        assert_eq!(*color, OverlayColor::rgb(0x7C, 0x3A, 0xED));
+        tag.clone()
+    }
+
+    #[test]
+    fn states_use_events_without_echoing_or_inferring_success() {
+        let now = Instant::now();
+        let mut state = LiveState::new(test_bounds(), now);
+        for cmd in [
+            "STATE asleep",
+            "STATE heard private",
+            "LEVEL 1",
+            "SAY late",
+            "USAGE 90",
+            "DONE",
+            "STATE awake done",
+            "STATE awake unverified",
+        ] {
+            send(&mut state, cmd, now);
+            assert!(
+                state
+                    .build_snapshot_at(test_bounds(), now)
+                    .items
+                    .is_empty()
+            );
+        }
+        for (cmd, icon, label) in [
+            ("STATE awake", TagIcon::Ready, "Ready"),
+            ("STATE listening secret", TagIcon::Mic, "Listening"),
+            ("STATE heard private words", TagIcon::Thinking, "Thinking"),
+            ("STATE heard running: type secret", TagIcon::Thinking, "Thinking"),
+            ("STATE awake", TagIcon::Thinking, "Thinking"),
+            ("CLICK 500 400", TagIcon::Action, "Clicking"),
+            ("POINTER 500 400", TagIcon::Action, "Working"),
+            ("POINTER 500 400 Scrolling", TagIcon::Action, "Scrolling"),
+            ("STATE awake unverified", TagIcon::Error, "Couldn't verify"),
+            ("STATE awake cancelled", TagIcon::Cancelled, "Cancelled"),
+            ("STATE heard failed", TagIcon::Error, "Couldn't finish"),
+            ("STATE awake done", TagIcon::Done, "Done"),
+            ("FAIL", TagIcon::Error, "Couldn't finish"),
+            ("DONE", TagIcon::Done, "Done"),
+        ] {
+            send(&mut state, cmd, now);
+            let t = tag(&state, now);
+            assert_eq!(t.icon, icon, "{cmd}");
+            assert_eq!(t.lines, [label]);
+            assert!(t.detail.is_empty());
+            assert_eq!(t.h, 34.0);
+            if icon == TagIcon::Action {
+                assert_eq!(t.x, 539.0);
+            } else {
+                assert!(t.x > 1500.0 && t.y >= 60.0 && t.y < 100.0);
+            }
+        }
+        assert!(parse_line("POINTER NaN 1").is_err());
+        assert!(parse_line("CLICK 1 inf").is_err());
+    }
+
+    #[test]
+    fn target_layout_flips_without_covering_virtual_points() {
+        let bounds = VirtualBounds {
+            x: -3000,
+            y: -1200,
+            width: 6000,
+            height: 3000,
+        };
+        let monitor = VirtualBounds {
+            x: -1920,
+            y: -1080,
+            ..test_bounds()
+        };
+        for (px, py, left_tail, angle) in [
+            (0., 0., true, 0.),
+            (1919., 0., false, 90.),
+            (0., 1079., true, -90.),
+            (1919., 1079., false, 180.),
+            (900., 510., true, 0.),
+        ] {
+            let point = (px - 1920., py - 1080.);
+            let [
+                OverlayItem::DropPointer { x, y, angle_deg, .. },
+                OverlayItem::TargetTag(t),
+            ] = place_tag(bounds, monitor, Some(point), TagIcon::Action, "Clicking", "")
+            else {
+                unreachable!()
+            };
+            let (tx, ty) = virtual_to_canvas(point.0, point.1, bounds);
+            assert_eq!(t.tail_left, left_tail);
+            assert_eq!(angle_deg, angle);
+            assert_eq!((x - tx).abs(), 4.0);
+            assert_eq!((y - ty).abs(), 4.0);
+            assert!(t.x >= 1080.0 && t.x + t.w <= 3000.0);
+            assert!(t.y >= 120.0 && t.y + t.h <= 1200.0);
+            assert!(t.x > tx + 30.0 || t.x + t.w < tx - 30.0);
+            assert!(t.tail_y >= t.y + 10.0 && t.tail_y <= t.y + t.h - 10.0);
+        }
+    }
+
+    #[test]
+    fn say_is_immediate_and_survives_a_coalesced_done() {
+        let now = Instant::now();
+        let mut state = LiveState::new(test_bounds(), now);
+        let message = "I found the report in Downloads. Open the folder to see all the files.";
+        send(&mut state, "STATE heard question", now);
+        send(&mut state, &format!("SAY {message}"), now);
+        let t = tag(&state, now);
+        assert_eq!(t.icon, TagIcon::Speech);
+        assert_eq!(t.lines.join(" "), message);
+        assert!(t.h > 34.0);
+        send(&mut state, "STATE awake done", now);
+        let t = tag(&state, now);
+        assert_eq!(t.icon, TagIcon::Done);
+        assert_eq!(t.detail.join(" "), message);
+        assert!(state.tick(now + Duration::from_secs(12)));
+        assert!(tag(&state, now + Duration::from_secs(12)).detail.is_empty());
+        send(&mut state, "SAY late answer", now);
+        send(&mut state, "STATE asleep", now);
+        assert!(
+            state
+                .build_snapshot_at(test_bounds(), now)
+                .items
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn draw_parses_all_guide_shapes_and_respects_ttl_and_clear() {
+        let t0 = Instant::now();
+        let target = test_bounds();
+        let mut state = LiveState::new(target, t0);
+
+        let lines = [
+            r#"DRAW circle 100 120 30 "Dot""#,
+            r#"DRAW box 200 210 140 60 "Panel""#,
+            r#"DRAW highlight 360 220 120 50 "Target""#,
+            r#"DRAW arrow 50 50 200 180 "Here""#,
+            r#"DRAW step 1 300 300 "Click""#,
+            r#"DRAW text 400 400 "Caption""#,
+            r#"DRAW answer 500 200 "All done""#,
+        ];
+
+        for line in lines {
+            let cmd = parse_line(line).unwrap().unwrap();
+            assert!(!state.apply_at(cmd, t0));
+        }
+        assert_eq!(state.draw_state.len(), lines.len());
+
+        let snap = state.build_snapshot_at(target, t0);
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Circle { cx: 100.0, cy: 120.0, color, .. } if *color == CANOPY)));
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Box { x: 200.0, y: 210.0, w: 140.0, h: 60.0, color, .. } if *color == CANOPY)));
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Box { x: 360.0, y: 220.0, w: 120.0, h: 50.0, .. })));
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Arrow { x1: 50.0, y1: 50.0, x2: 200.0, y2: 180.0, .. })));
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::StepBadge { cx: 300.0, cy: 300.0, number: 1, .. })));
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Label { x: 400.0, y: 400.0, text, .. } if text == "Caption")));
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Card { x: 500.0, y: 200.0, body, .. } if body == "All done")));
+
+        // `DRAW clear` clears everything immediately.
+        state.apply_at(parse_line("DRAW clear").unwrap().unwrap(), t0);
+        assert!(state.draw_state.is_empty());
+
+        // TTL auto-expiry clears non-kept annotations cleanly.
+        state.apply_at(
+            parse_line("DRAW box 10 20 80 40 green").unwrap().unwrap(),
+            t0,
+        );
+        let snap_explicit = state.build_snapshot_at(target, t0);
+        assert!(snap_explicit.items.iter().any(|i| matches!(
+            i,
+            OverlayItem::Box {
+                x: 10.0,
+                y: 20.0,
+                color: OverlayColor { r: 0x34, g: 0xC7, b: 0x59, a: 255 },
+                ..
+            }
+        )));
+        assert_eq!(state.draw_state.len(), 1);
+        assert!(state.tick(t0 + DEFAULT_TTL + Duration::from_millis(1)));
+        assert!(state.draw_state.is_empty());
+
+        // `DRAW_CLEAR` clears kept annotations too.
+        state.apply_at(
+            parse_line("DRAW circle 80 90 25 keep").unwrap().unwrap(),
+            t0,
+        );
+        assert_eq!(state.draw_state.len(), 1);
+        state.apply_at(parse_line("DRAW_CLEAR").unwrap().unwrap(), t0);
+        assert!(state.draw_state.is_empty());
+
+        // `SHOW clear` and `STATE asleep` also clear active drawings.
+        state.apply_at(parse_line("DRAW circle 80 90 25").unwrap().unwrap(), t0);
+        state.apply_at(parse_line("SHOW clear").unwrap().unwrap(), t0);
+        assert!(state.draw_state.is_empty());
+
+        state.apply_at(parse_line("DRAW box 10 10 50 50").unwrap().unwrap(), t0);
+        state.apply_at(parse_line("STATE asleep").unwrap().unwrap(), t0);
+        assert!(state.draw_state.is_empty());
+
+        // Invalid DRAW lines fail cleanly.
+        assert!(parse_line("DRAW").is_err());
+        assert!(parse_line("DRAW notashape 1 2 3").is_err());
+    }
+
+    #[test]
+    fn draw_respects_multi_monitor_offset_and_targets_the_annotation() {
+        let t0 = Instant::now();
+        let virtual_bounds = VirtualBounds {
+            x: -1920,
+            y: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let target = VirtualBounds {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut state = LiveState::new(target, t0);
+
+        state.apply_at(
+            parse_line("DRAW circle 300 400 35").unwrap().unwrap(),
+            t0,
+        );
+        let snap = state.build_snapshot_at(virtual_bounds, t0);
+        assert!(snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Circle { cx: 300.0, cy: 400.0, .. })));
+        assert_eq!(state.focus.as_ref().unwrap().point, (-1620.0, 400.0));
+        assert!(snap.items.iter().any(|i| matches!(i, OverlayItem::TargetTag(t) if t.x == 339.0)));
+        state.tick(t0 + DEFAULT_TTL);
+        assert!(state.focus.is_none());
+
+        // Right-hand monitor gets shifted by +1920 on canvas.
+        let right_target = VirtualBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut right_state = LiveState::new(right_target, t0);
+        right_state.apply_at(
+            parse_line("DRAW box 100 50 120 80").unwrap().unwrap(),
+            t0,
+        );
+        let right_snap = right_state.build_snapshot_at(virtual_bounds, t0);
+        assert!(right_snap
+            .items
+            .iter()
+            .any(|i| matches!(i, OverlayItem::Box { x: 2020.0, y: 50.0, w: 120.0, h: 80.0, .. })));
+        assert_eq!(
+            right_state.focus.as_ref().unwrap().point,
+            (160.0, 90.0)
+        );
+    }
+
+    #[test]
+    fn confirm_takes_priority_counts_down_and_expires_without_success() {
+        let t0 = Instant::now();
+        let target = test_bounds();
+        let mut state = LiveState::new(target, t0);
+
+        assert!(parse_line("CONFIRM").is_err());
+        assert!(parse_line("CONFIRM id 0 nope").is_err());
+        assert!(parse_line("CONFIRM id -3 nope").is_err());
+        assert!(parse_line("CONFIRM id 5").is_err());
+
+        send(&mut state, "STATE awake", t0);
+        send(&mut state, "CLICK 420 180", t0);
+        send(&mut state, "CONFIRM del-42 10 Delete temp folder", t0);
+        send(&mut state, "STATE listening", t0);
+        send(&mut state, "STATE heard allow", t0);
+        send(&mut state, "SAY Some other response", t0);
+        send(&mut state, "USAGE 500 tok", t0);
+        let t = tag(&state, t0);
+        assert_eq!(t.icon, TagIcon::Shield);
+        assert_eq!(t.x, 459.0);
+        assert_eq!(t.lines, ["Delete temp folder"]);
+        assert_eq!(t.detail.join(" "), "Say “allow” or “cancel”  ·  Cancels in 10s");
+        let t_mid = t0 + Duration::from_millis(5650);
+        assert!(state.tick(t_mid));
+        assert!(tag(&state, t_mid).detail.join(" ").ends_with("Cancels in 5s"));
+        assert_eq!(state.next_timeout(t_mid), Duration::from_millis(350));
+
+        // Wrong ID does not clear.
+        state.apply_at(
+            parse_line("CONFIRM_CLEAR other-id").unwrap().unwrap(),
+            t_mid,
+        );
+        assert!(state.confirm.is_some());
+
+        // Auto-expiry clears cleanly.
+        let t_end = t0 + Duration::from_secs(10);
+        assert!(state.tick(t_end));
+        assert!(state.confirm.is_none());
+
+        assert_ne!(tag(&state, t_end).icon, TagIcon::Done);
+
+        // Matching ID and bare CONFIRM_CLEAR both clear.
+        state.apply_at(
+            parse_line("CONFIRM c1 12 Run script").unwrap().unwrap(),
+            t_end,
+        );
+        state.apply_at(parse_line("CONFIRM_CLEAR c1").unwrap().unwrap(), t_end);
+        assert!(state.confirm.is_none());
+
+        state.apply_at(
+            parse_line("CONFIRM c2 12 Send email").unwrap().unwrap(),
+            t_end,
+        );
+        state.apply_at(parse_line("CONFIRM_CLEAR").unwrap().unwrap(), t_end);
+        assert!(state.confirm.is_none());
+    }
+
+    #[test]
+    fn usage_stays_inside_the_tag_and_clears() {
+        let now = Instant::now();
+        let mut state = LiveState::new(test_bounds(), now);
+        send(&mut state, "STATE awake", now);
+        send(&mut state, "USAGE 1.2k tok ($0.002)", now);
+        assert_eq!(tag(&state, now).detail, ["1.2k tok ($0.002)"]);
+        send(&mut state, "USAGE", now);
+        assert!(tag(&state, now).detail.is_empty());
     }
 }

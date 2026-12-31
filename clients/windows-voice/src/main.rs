@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use freefall_windows_voice::{
-    is_quit_command, overlay_action_for_command, EnergyVad, OverlayIndicator, VoiceController,
-    VoiceEvent, VoiceState,
+    is_quit_command, overlay_action_for_command, EnergyVad, OverlayIndicator, PhraseConfig,
+    VoiceController, VoiceEvent, VoiceState,
 };
 
 const DEFAULT_SCRIPT: &[&str] = &[
@@ -201,7 +201,7 @@ fn handle_voice_events(
                 ));
             }
             VoiceEvent::WentToSleep => {
-                printer.human("  -> Going to sleep. Say \"hey pip\" to wake.");
+                printer.human("  -> Going to sleep.");
             }
             VoiceEvent::StateChanged { from, to } => {
                 printer.human(&format!(
@@ -328,8 +328,9 @@ fn run_live(emit_overlay: bool, use_dictation: bool) -> i32 {
     if use_dictation {
         printer.human("  dictation grammar: on (low weight)");
     }
+    let name = env::var("FREEFALL_PIP_NAME").unwrap_or_else(|_| "pip".to_string());
     printer.human(&format!(
-        "  initial state: {:?} | overlay: {:?} | say \"hey pip\" to wake, \"exit\" to quit",
+        "  initial state: {:?} | overlay: {:?} | say \"hey {name}\" to wake, \"exit\" to quit",
         VoiceState::Asleep,
         OverlayIndicator::from_state(VoiceState::Asleep)
     ));
@@ -346,7 +347,7 @@ fn run_live(emit_overlay: bool, use_dictation: bool) -> i32 {
     };
     let mut reader = BufReader::new(stdout);
 
-    let mut controller = VoiceController::default();
+    let mut controller = VoiceController::new(PhraseConfig::for_name(&name));
     let mut vad = EnergyVad::new(LIVE_VAD_THRESHOLD, LIVE_VAD_HANGOVER_FRAMES);
     let mut saw_ready = false;
     let mut saw_error = false;

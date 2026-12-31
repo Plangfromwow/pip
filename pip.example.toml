@@ -1,0 +1,19 @@
+# Copy to pip.local.toml or a private location outside the repository.
+# Only a profile you select at launch is loaded. Keep credentials out of this file.
+name = "Nova"
+app = "chrome"
+tts_backend = "edge"
+# tts_voice = "en-US-AriaNeural"
+
+[aliases]
+"work browser" = "brave"
+"project notes" = "obsidian"
+"editor" = "code"
+
+[t3]
+# Use an existing absolute path inside your T3 project to enable dictated tasks.
+# project = 'D:\projects\example'
+model = "gpt-6.2-sol"
+effort = "low"
+# Separate opt-in for sending bug reports about this Freefall checkout.
+send_reports = false

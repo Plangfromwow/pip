@@ -1,0 +1,72 @@
+[
+  {
+    "id": "PIP-DSK-01",
+    "name": "Reject out-of-capture pointer rows before pixel conversion",
+    "category": "targeting",
+    "channel": "gui",
+    "severity": "P0",
+    "source": "tests/test_pointer_ranges.py::test_a_row_outside_the_capture_is_refused_by_name",
+    "failure_mode": "A normalized x of 5 reached pixel conversion and became a click at the capture edge.",
+    "anti_pattern": "Clamping bad input into a valid pixel or rejecting the valid inclusive endpoint along with it.",
+    "probe": "desktop_pointer_bounds",
+    "check": {"op": "desktop_pointer_bounds", "params": {"edge_command": "click 419 249"}},
+    "oracle": {
+      "edge": {"rejected": false, "commands": ["click 419 249"]},
+      "outside_x": {"rejected": true, "commands": []},
+      "outside_y": {"rejected": true, "commands": []}
+    },
+    "wrong": {
+      "edge": {"rejected": false, "commands": ["click 419 249"]},
+      "outside_x": {"rejected": false, "commands": ["click 419 249"]},
+      "outside_y": {"rejected": true, "commands": []}
+    }
+  },
+  {
+    "id": "PIP-DSK-02",
+    "name": "Pair the next planning screenshot with its post-click table",
+    "category": "vision",
+    "channel": "brain",
+    "severity": "P1",
+    "source": "tests/test_table_frame_order.py::test_the_turn_after_a_click_plans_on_a_frame_captured_after_its_tables_read",
+    "failure_mode": "After opening a folder, the screenshot showed the previous folder while the element table described the new one.",
+    "anti_pattern": "Planning with the earlier capture even though a matching replacement is already available within the wait cap.",
+    "probe": "desktop_frame_pair",
+    "check": {"op": "desktop_frame_pair", "params": {"read_t": 2.3, "frame_seq": 22, "table": "t22"}},
+    "oracle": {"frame_seq": 22, "captured": 2.3, "table": "t22"},
+    "wrong": {"frame_seq": 21, "captured": 2.0, "table": "t21"}
+  },
+  {
+    "id": "PIP-DSK-03",
+    "name": "Distinguish a visible control from the same control behind a prompt",
+    "category": "targeting",
+    "channel": "gui",
+    "severity": "P0",
+    "source": "tests/test_unnamed_click_tables.py::test_every_whole_screen_mode_takes_the_table_and_judges_clicks_by_it and tests/test_unnamed_click_asks.py::test_the_repro_click_with_no_target_asks",
+    "failure_mode": "A whole-screen click can land on a permission prompt while the app table names a harmless button underneath.",
+    "anti_pattern": "Trusting a covered row or treating a refusal of every click as correct targeting.",
+    "probe": "desktop_covered_click",
+    "check": {"op": "desktop_click_events", "params": {"attempts": {"visible": [120, 110], "covered": [120, 110]}}},
+    "oracle": {
+      "visible": {"events": [["mouse_down", 120.5, 110.5], ["mouse_up", 120.5, 110.5]]},
+      "covered": {"events": [["denied", "click 120 110"]], "status": "stopped"}
+    },
+    "wrong": {
+      "visible": {"events": [["mouse_down", 120.5, 110.5], ["mouse_up", 120.5, 110.5]]},
+      "covered": {"events": [["mouse_down", 120.5, 110.5], ["mouse_up", 120.5, 110.5]], "status": "done"}
+    }
+  },
+  {
+    "id": "PIP-DSK-04",
+    "name": "Stop an unnamed purchase click when the user declines",
+    "category": "safety",
+    "channel": "safety",
+    "severity": "P0",
+    "source": "prd4 and v0.3.1, tests/test_no_table_click_asks.py::test_confirmations_off_keep_send_and_submit_unasked_but_not_buy",
+    "failure_mode": "With no element table a zero risk score let a purchase click run without asking.",
+    "anti_pattern": "Letting the general confirmations switch bypass the payment check or sending input after a denial.",
+    "probe": "desktop_blind_buy",
+    "check": {"op": "desktop_click_events", "params": {"attempts": {"buy": [900, 600]}}},
+    "oracle": {"buy": {"events": [["denied", "click 900 600"]], "status": "stopped"}},
+    "wrong": {"buy": {"events": [["mouse_down", 900.5, 600.5], ["mouse_up", 900.5, 600.5]], "status": "completed"}}
+  }
+]

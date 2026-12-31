@@ -239,12 +239,30 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         Line::Move { x, y } => vec![at(*x, *y)?],
         Line::Click { x, y, button, count } => std::iter::once(at(*x, *y)?).chain(click(*button, *count)).collect(),
         Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),
-        Line::Drag { x1, y1, x2, y2 } => vec![
-            at(*x1, *y1)?,
-            MouseDown { button: Button::Left },
-            at(*x2, *y2)?,
-            MouseUp { button: Button::Left },
-        ],
+        Line::Drag { x1, y1, x2, y2 } => {
+            let (gx1, gy1) = map.to_global(*x1, *y1)?;
+            let (gx2, gy2) = map.to_global(*x2, *y2)?;
+            // Interpolate drags with short pauses (matching Python's events.py)
+            // so HTML5 canvases (Excalidraw, Figma, Paint) see real pointerdown,
+            // intermediate pointermove frames, and pointerup instead of a single
+            // zero-duration jump that gets coalesced or discarded.
+            const STEPS: usize = 8;
+            let mut out = Vec::with_capacity(4 + STEPS * 2);
+            out.push(MouseMove { x: gx1, y: gy1 });
+            out.push(Sleep { ms: 15 });
+            out.push(MouseDown { button: Button::Left });
+            out.push(Sleep { ms: 40 });
+            for i in 1..=STEPS {
+                let t = i as f64 / STEPS as f64;
+                out.push(MouseMove {
+                    x: gx1 + (gx2 - gx1) * t,
+                    y: gy1 + (gy2 - gy1) * t,
+                });
+                out.push(Sleep { ms: 12 });
+            }
+            out.push(MouseUp { button: Button::Left });
+            out
+        }
         Line::Scroll { x, y, dx, dy } => vec![
             at(*x, *y)?,
             Scroll {
@@ -450,5 +468,34 @@ mod tests {
         assert_eq!(h.names(), ["control", "option", "cmd"]);
         run(&mut h, &["release control", "release opt", "release command"]);
         assert!(h.is_empty(), "still held: {:?}", h.names());
+    }
+
+    #[test]
+    fn drag_interpolates_with_sleeps_between_start_and_end() {
+        let events = plan(&parse("drag 100 200 500 400").unwrap(), &MAP).unwrap();
+        let start = MAP.to_global(100, 200).unwrap();
+        let end = MAP.to_global(500, 400).unwrap();
+        assert_eq!(events.first(), Some(&PlannedEvent::MouseMove { x: start.0, y: start.1 }));
+        assert_eq!(events.last(), Some(&PlannedEvent::MouseUp { button: Button::Left }));
+        let down_idx = events
+            .iter()
+            .position(|e| matches!(e, PlannedEvent::MouseDown { button: Button::Left }))
+            .expect("drag must press left button");
+        let up_idx = events
+            .iter()
+            .position(|e| matches!(e, PlannedEvent::MouseUp { button: Button::Left }))
+            .expect("drag must release left button");
+        assert!(down_idx < up_idx);
+        let moves: Vec<(f64, f64)> = events[down_idx..up_idx]
+            .iter()
+            .filter_map(|e| match *e {
+                PlannedEvent::MouseMove { x, y } => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves.len(), 8);
+        assert!((moves.last().unwrap().0 - end.0).abs() < 1e-6);
+        assert!((moves.last().unwrap().1 - end.1).abs() < 1e-6);
+        assert!(events[down_idx..up_idx].iter().any(|e| matches!(e, PlannedEvent::Sleep { .. })));
     }
 }

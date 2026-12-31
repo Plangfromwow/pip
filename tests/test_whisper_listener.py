@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -13,7 +15,8 @@ LISTENER_DIR = REPO_ROOT / "clients" / "windows-voice"
 if str(LISTENER_DIR) not in sys.path:
     sys.path.insert(0, str(LISTENER_DIR))
 
-from whisper_listener import UtteranceSegmenter, is_likely_hallucination  # noqa: E402
+from whisper_listener import CHUNK_MS as LIVE_CHUNK_MS  # noqa: E402
+from whisper_listener import UtteranceSegmenter, is_likely_hallucination, parse_args  # noqa: E402
 
 SAMPLE_RATE = 16000
 CHUNK_MS = 100
@@ -31,6 +34,45 @@ def feed_chunks(seg: UtteranceSegmenter, chunks: list[np.ndarray]) -> list[np.nd
     for chunk in chunks:
         out.extend(seg.feed(chunk))
     return out
+
+
+class TestLiveEndpoint(unittest.TestCase):
+    def test_resumed_speech_restarts_quiet_timer(self) -> None:
+        seg = UtteranceSegmenter()
+        speech = [make_chunk(LIVE_CHUNK_MS, 0.08)] * (400 // LIVE_CHUNK_MS)
+        quiet = [make_chunk(LIVE_CHUNK_MS, 0.0)] * (600 // LIVE_CHUNK_MS)
+        chunks = speech + quiet + speech + quiet
+        self.assertEqual(feed_chunks(seg, chunks), [])
+        tail = make_chunk(LIVE_CHUNK_MS, 0.0)
+        emitted = seg.feed(tail)
+        self.assertEqual(len(emitted), 1)
+        np.testing.assert_array_equal(emitted[0], np.concatenate(chunks + [tail]))
+
+    def test_background_noise_and_short_spike_do_not_trigger_transcription(self) -> None:
+        seg = UtteranceSegmenter()
+        noise = make_chunk(LIVE_CHUNK_MS, 0.01)
+        spike = make_chunk(LIVE_CHUNK_MS, 0.08)
+        self.assertEqual(feed_chunks(seg, [noise] * 20 + [spike] + [noise] * 13), [])
+        self.assertFalse(seg.in_speech)
+
+    @patch.dict(os.environ)
+    def test_live_endpoint_latency_and_overrides(self) -> None:
+        key = "FREEFALL_WHISPER_END_SILENCE_MS"
+        os.environ.pop(key, None)
+        default = parse_args([])
+        os.environ[key] = "1000"
+        env = parse_args([])
+        cli = parse_args(["--end-silence-ms", "800"])
+        for args, expected_ms in [(default, 650), (env, 1000), (cli, 800)]:
+            with self.subTest(expected_ms=expected_ms):
+                seg = UtteranceSegmenter(end_silence_ms=args.end_silence_ms)
+                speech = make_chunk(LIVE_CHUNK_MS, 0.08)
+                noise = make_chunk(LIVE_CHUNK_MS, 0.008)
+                self.assertEqual(feed_chunks(seg, [speech] * (400 // LIVE_CHUNK_MS)), [])
+                for _ in range(expected_ms // LIVE_CHUNK_MS - 1):
+                    self.assertEqual(seg.feed(noise), [])
+                self.assertEqual(len(seg.feed(noise)), 1)
+                self.assertFalse(seg.in_speech)
 
 
 class TestUtteranceSegmenter(unittest.TestCase):

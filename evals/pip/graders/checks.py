@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from . import desktop, intent, profile, report
+
 CheckResult = tuple[bool, str, str]
 CheckFn = Callable[[dict[str, Any], dict[str, Any]], CheckResult]
 
@@ -293,12 +295,20 @@ CHECKS: dict[str, CheckFn] = {
 }
 
 
+EXTRA_PROBES: dict[str, Callable[[], CheckResult]] = {}
+for module in (desktop, intent, profile, report):
+    if CHECKS.keys() & module.CHECKS.keys() or EXTRA_PROBES.keys() & module.PROBES.keys():
+        raise ValueError(f"duplicate check or probe in {module.__name__}")
+    CHECKS.update(module.CHECKS)
+    EXTRA_PROBES.update(module.PROBES)
+
+
 def run_check(check_spec: dict[str, Any], trace: dict[str, Any]) -> CheckResult:
     """Run a declarative check spec against a trace dict."""
     op = check_spec.get("op")
     if not isinstance(op, str) or op not in CHECKS:
         return False, f"unknown check op: {op!r}", "harness"
-    params = check_spec.get("params") or {}
+    params = check_spec.get("params", {})
     if not isinstance(params, dict):
         return False, "check.params must be a dict", "harness"
     try:

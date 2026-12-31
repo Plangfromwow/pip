@@ -8,14 +8,18 @@
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
+    scroll the page down | scroll half a page up | scroll one page down
+                               -> same wheel actions in a known browser
     next tab | previous tab    -> press control+tab | press control+shift+tab
     zoom in | zoom out         -> press cmd+= | press cmd+-   (ctrl on Windows and Linux)
-    find | open the find bar | go back | go forward | reload | new tab | undo
+    find | open the find bar | go back | go forward | reload | new tab | close tab | undo
     reopen tab | address bar | scroll to top | scroll to bottom | reset zoom
+    snap left/right | maximize/minimize | next/previous monitor | next window
+    copy | paste | select all | save
     (and Spanish: buscar en esta página, atrás, adelante, recargar, nueva pestaña, deshacer)
-                               -> press cmd+f | cmd+[ | cmd+] | cmd+r | cmd+t | cmd+z
-                                  (ctrl+f, alt+left, alt+right, ctrl+r, ctrl+t, ctrl+z off macOS)
-                                  all but undo only in a known browser (is_browser)
+                               -> press cmd+f | cmd+[ | cmd+] | cmd+r | cmd+t | cmd+w | cmd+z
+                                  (ctrl+f, alt+left, alt+right, ctrl+r, ctrl+t, ctrl+w, ctrl+z off macOS)
+                                  all but global edit/window shortcuts and undo only in a known browser (is_browser)
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
     type <text>                -> type "<text>"
@@ -120,6 +124,7 @@ _PAGE_SCROLL = re.compile(
     r"(?:page|screen)s?$",
 )
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$")
+_BROWSER_SCROLL = re.compile(r"scroll\s+(this|the|a|one|half(?:\s+a)?)\s+page\s+(up|down)")
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$")
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$")
 _SWITCH = re.compile(r"^switch\s+to\s+(.+)$", re.I)
@@ -145,15 +150,29 @@ _SHORTCUT_PHRASES = {
     "back": r"(?:go\s+)?back|go\s+back\s+a\s+page|(?:ir\s+)?atr[aá]s|vuelve\s+atr[aá]s|volver(?:\s+atr[aá]s)?|regresar",
     "forward": r"go\s+forward|(?:ir\s+)?adelante|avanzar",  # a bare "forward" could mean an email
     "reload": (
-        r"(?:reload|refresh)(?:\s+(?:the|this)\s+page)?"
+        r"(?:reload|refresh)(?:\s+(?:the|this|current|the\s+current)\s+(?:page|tab))?"
         r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
     ),
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "close_tab": r"close\s+tab",
     "reopen_tab": r"reopen\s+(?:closed\s+|last\s+)?tab|undo\s+close\s+tab",
-    "address_bar": r"(?:(?:focus|select)\s+)?(?:address|url|location)\s+bar",
-    "top_of_page": r"scroll\s+to\s+(?:the\s+)?top|go\s+to\s+(?:the\s+)?top|top\s+of\s+(?:the\s+)?page",
-    "bottom_of_page": r"scroll\s+to\s+(?:the\s+)?bottom|go\s+to\s+(?:the\s+)?bottom|bottom\s+of\s+(?:the\s+)?page",
+    "address_bar": r"(?:(?:focus|select|go\s+to)\s+(?:the\s+)?)?(?:address|url|location)\s+bar",
+    "top_of_page": r"(?:scroll|go)\s+to\s+(?:the\s+)?top(?:\s+of\s+(?:the|this)\s+page)?|top\s+of\s+(?:the\s+)?page",
+    "bottom_of_page": (
+        r"(?:scroll|go)\s+to\s+(?:the\s+)?bottom(?:\s+of\s+(?:the|this)\s+page)?|bottom\s+of\s+(?:the\s+)?page"
+    ),
     "zoom_reset": r"reset\s+zoom|actual\s+size",
+    "snap_left": r"(?:snap|window)\s+left",
+    "snap_right": r"(?:snap|window)\s+right",
+    "maximize_window": r"maximize(?:\s+window)?",
+    "minimize_window": r"minimize(?:\s+window)?",
+    "next_monitor": r"(?:move\s+to\s+)?next\s+monitor|move\s+to\s+monitor\s+2",
+    "prev_monitor": r"(?:move\s+to\s+)?(?:previous|prev)\s+monitor|move\s+to\s+monitor\s+1",
+    "next_window": r"(?:next|switch)\s+window",
+    "copy": r"copy(?:\s+that)?",
+    "paste": r"paste(?:\s+that)?",
+    "select_all": r"select\s+all",
+    "save": r"save(?:\s+file)?",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$")
@@ -169,11 +188,26 @@ BROWSER_ONLY = frozenset(
         "forward",
         "reload",
         "new_tab",
+        "close_tab",
         "reopen_tab",
         "address_bar",
         "top_of_page",
         "bottom_of_page",
         "zoom_reset",
+    }
+)
+# Window-management chords whose bindings belong to Windows/Linux desktops
+# (the canonical Win/Super key in act/keys.py and the clients is "cmd").
+# On macOS these stay with the model so existing macOS behavior never shifts.
+WINDOWS_LINUX_ONLY = frozenset(
+    {
+        "snap_left",
+        "snap_right",
+        "maximize_window",
+        "minimize_window",
+        "next_monitor",
+        "prev_monitor",
+        "next_window",
     }
 )
 # Browser app names as the clients report them (macOS localizedName, the
@@ -234,12 +268,31 @@ def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
         return ("cmd", "up") if mac else ("control", "home")
     if name == "bottom_of_page":
         return ("cmd", "down") if mac else ("control", "end")
+    if name == "snap_left":
+        return ("cmd", "left")
+    if name == "snap_right":
+        return ("cmd", "right")
+    if name == "maximize_window":
+        return ("cmd", "up")
+    if name == "minimize_window":
+        return ("cmd", "down")
+    if name == "next_monitor":
+        return ("cmd", "shift", "right")
+    if name == "prev_monitor":
+        return ("cmd", "shift", "left")
+    if name == "next_window":
+        return ("alt", "tab")
     key = {
         "find": "f",
         "reload": "r",
         "new_tab": "t",
+        "close_tab": "w",
         "address_bar": "l",
         "zoom_reset": "0",
+        "copy": "c",
+        "paste": "v",
+        "select_all": "a",
+        "save": "s",
         "undo": "z",
     }[name]
     return ("cmd" if mac else "control", key)
@@ -376,6 +429,7 @@ def match(
     now: float | None = None,
     platform: str | None = None,
     app: str | None = None,
+    mode: str | None = None,
     home: Path | None = None,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
@@ -386,6 +440,7 @@ def match(
     `app` is the app input goes to (the target app, else the frontmost app
     the client reports; None: unknown). Browser shortcuts match only when it
     is a known browser (BROWSER_ONLY).
+    `mode` selects a supported equivalent when a client cannot post a chord.
     `home` is the user's home folder on a Mac (None: not known): "open my
     Projects folder" then opens ~/Projects when that folder exists.
     """
@@ -439,10 +494,16 @@ def match(
         # only this copy: the text that gets typed must stay as it was sent.
         m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
         if m and m.lastgroup:
+            if m.lastgroup in WINDOWS_LINUX_ONLY and resolve_platform(platform) == "macos":
+                return None
             if m.lastgroup in BROWSER_ONLY and not is_browser(app):
                 # Not here, and not as anything else either: "open the find
                 # bar" must not become `open "find bar"`.
                 return None
+            # Windows background input cannot post modifiers. F5 refreshes the
+            # selected browser tab without changing the user's keyboard state.
+            if m.lastgroup == "reload" and mode == "background" and resolve_platform(platform) == "windows":
+                return Intent("press", keys=("f5",))
             return Intent("press", keys=_shortcut_keys(m.lastgroup, platform))
 
     if verb == "type" and rest:
@@ -493,6 +554,15 @@ def match(
             if "." not in name and "/" not in name and not set(name.lower().split()) & _NOT_AN_APP:
                 return Intent("open", text=name, switch=True, local=is_app or is_folder)
         return None
+
+    if m := _BROWSER_SCROLL.fullmatch(low):
+        if not is_browser(app):
+            return None
+        sign = 1 if m[2] == "down" else -1
+        # "The page" names the target. Only an explicit amount requests a page-sized step.
+        if m[1] in ("this", "the"):
+            return Intent("scroll", dy=sign * DEFAULT_NOTCHES * NOTCH_PX)
+        return Intent("scroll", pages=sign * (0.5 if m[1].startswith("half") else 1.0))
 
     m = _SCROLL.match(low)
     if m:

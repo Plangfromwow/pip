@@ -118,13 +118,57 @@ impl uia::Cached for CachedElement {
     }
 }
 
+/// Native handles are often zero for web controls. Keep their source root
+/// and its physical bounds alongside the COM reference.
+struct LiveElement {
+    element: IUIAutomationElement,
+    top: isize,
+    bounds: [i32; 4],
+}
+
+impl LiveElement {
+    fn validate(&self, uia: &IUIAutomation, target: TargetBinding, password: bool) -> Result<(), String> {
+        let top = probe::hwnd(self.top);
+        let el = &self.element;
+        // SAFETY: read-only live and cached UIA properties. Walk virtual
+        // controls to their nearest native host, including Store CoreWindows.
+        unsafe {
+            let walker = uia.RawViewWalker().map_err(|_| "stale_target")?;
+            let mut node = el.clone();
+            let mut host = None;
+            for _ in 0..40 {
+                if node.CurrentProcessId().ok().map(|pid| pid as u32) != Some(target.pid) {
+                    return Err("stale_target".into());
+                }
+                let h = node.CurrentNativeWindowHandle().map_err(|_| "stale_target")?;
+                if !h.0.is_null() {
+                    host = Some(h);
+                    break;
+                }
+                node = walker.GetParentElement(&node).map_err(|_| "stale_target")?;
+            }
+            let h = host.ok_or("stale_target")?;
+            if probe::pid_of(h) != target.pid
+                || probe::root_of(h) != top
+                || el.CurrentIsPassword().map(|p| p.as_bool()).ok() != Some(password)
+                || el.CurrentBoundingRectangle().map_err(|_| "stale_target")?
+                    != el.CachedBoundingRectangle().map_err(|_| "stale_target")?
+                || probe::target_rect(top, target) != Some(self.bounds)
+            {
+                return Err("stale_target".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
-    store: Vec<IUIAutomationElement>,
+    store: Vec<LiveElement>,
     last: Vec<UiaElement>,
 }
 
@@ -157,7 +201,15 @@ impl WinAx {
     }
 
     /// One cached element to the pure struct; its value read only when allowed and visible.
-    fn read(&mut self, e: &CachedElement, under_password: bool, listed: bool) -> UiaElement {
+    fn read(
+        &mut self,
+        e: &CachedElement,
+        under_password: bool,
+        listed: bool,
+        top: isize,
+        bounds: [i32; 4],
+        target: TargetBinding,
+    ) -> UiaElement {
         let (is_password, rect) = (uia::Cached::is_password(e), uia::Cached::rect(e));
         let e = &e.0;
         // SAFETY: cached reads on an element from this thread's UIA client.
@@ -181,12 +233,23 @@ impl WinAx {
                 rect,
                 ..Default::default()
             };
-            self.store.push(e.clone());
+            self.store.push(LiveElement {
+                element: e.clone(),
+                top,
+                bounds,
+            });
+            if out.native_window != 0 && probe::root_of(probe::hwnd(out.native_window)) != probe::hwnd(top) {
+                // A provider can expose controls from a different window of
+                // this same process. Drop that subtree at the owner filter.
+                out.process_id = 0;
+            }
             // Skip live cross-process COM ValuePattern IPC for offscreen controls:
             // offscreen entries are kept only for safety-gate name checks.
             if listed
+                && out.process_id == target.pid
                 && uia::reads_value(control_type, is_password, under_password)
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                && e.CurrentIsPassword().is_ok_and(|b| !b.as_bool())
                 && let Ok(v) = p.CurrentValue()
             {
                 out.value = Some(uia::clip_value(&v.to_string()));
@@ -243,17 +306,23 @@ impl Accessibility for WinAx {
         let mut budget = uia::Budget::default();
         // Keys in Background go to the target's focus window even while
         // another app is in front (UIA then reports no keyboard focus).
-        let focus = super::input::focus_window(target).map(|h| h.0 as isize).unwrap_or(0);
-        let windows = probe::windows();
+        let windows = probe::fresh_windows();
+        let focus = super::input::focus_window(target, &windows)
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
         let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
             .into_iter()
             .rev()
+            .filter(|(_, rect)| winlist::overlaps(*rect, region))
             .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
         for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
+            let Some(bounds) = probe::target_rect(probe::hwnd(hwnd), target) else {
+                continue;
+            };
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid {
                 continue; // changed owner between the list and the read
@@ -263,9 +332,13 @@ impl Accessibility for WinAx {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
-            let mut read = |e: &CachedElement, under_password, listed| self.read(e, under_password, listed);
+            let mut read =
+                |e: &CachedElement, under_password, listed| self.read(e, under_password, listed, hwnd, bounds, target);
             let root = CachedElement(root, focus);
             if let Some(mut e) = uia::read_subtree_with_visibility(&root, false, 0, None, &mut budget, &mut read) {
+                if probe::target_rect(probe::hwnd(hwnd), target) != Some(bounds) {
+                    continue;
+                }
                 map_rects(&mut e, region, frame);
                 self.last.push(e);
             }
@@ -282,9 +355,11 @@ impl Accessibility for WinAx {
         let found = uia::locate(&self.last, element, &start, target)
             .ok_or("stale_target")?
             .clone();
-        let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
+        let entry = self.store.get(found.handle).ok_or("stale_target")?;
+        let live = &entry.element;
         let mut e = found;
-        e.patterns = Self::patterns(&live);
+        e.patterns = Self::patterns(live);
+        entry.validate(&self.uia, target, e.is_password)?;
         // The current text, to append to (never read for a password field:
         // plan_act refuses those before anything is read or written).
         let current = if matches!(action, AxAction::Insert(_)) && !e.is_password {
@@ -304,6 +379,9 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        if matches!(action, AxAction::Insert(_)) {
+            entry.validate(&self.uia, target, e.is_password)?;
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

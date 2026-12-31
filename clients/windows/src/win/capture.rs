@@ -8,7 +8,8 @@
 //! capture border around what is being shared for the whole run: the
 //! system's own live indicator, next to the client's disclosure line.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -313,38 +314,50 @@ impl Drop for Stream {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Monitor {
     handle: HMONITOR,
     /// `[left, top, right, bottom]`, physical pixels.
     rect: [i32; 4],
+    /// Windows GDI device name, e.g. `\\.\DISPLAY3`.
+    device: String,
 }
 
 unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the &mut Vec<(HMONITOR, bool, RECT)> passed below.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, bool, RECT)>) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: valid monitor handle from the enumeration and a sized struct.
-    if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
-        out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
+    // SAFETY: lparam is the &mut Vec<(HMONITOR, bool, RECT, String)> passed below.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, bool, RECT, String)>) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: valid monitor handle from the enumeration and a sized MONITORINFOEXW whose first field is MONITORINFO.
+    if unsafe { GetMonitorInfoW(m, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }.as_bool() {
+        let len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let device = String::from_utf16_lossy(&info.szDevice[..len]);
+        out.push((
+            m,
+            info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            info.monitorInfo.rcMonitor,
+            device,
+        ));
     }
     BOOL(1)
 }
 
 /// Monitors, the primary first: display 1 is the primary monitor.
 fn monitors() -> Vec<Monitor> {
-    let mut found: Vec<(HMONITOR, bool, RECT)> = Vec::new();
+    let mut found: Vec<(HMONITOR, bool, RECT, String)> = Vec::new();
     // SAFETY: the callback only pushes into `found`, which outlives the call.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
-    found.sort_by_key(|(_, primary, r)| (!primary, r.left, r.top));
+    found.sort_by_key(|(_, primary, r, _)| (!primary, r.left, r.top));
     found
         .into_iter()
-        .map(|(handle, _, r)| Monitor {
+        .map(|(handle, _, r, device)| Monitor {
             handle,
             rect: [r.left, r.top, r.right, r.bottom],
+            device,
         })
         .collect()
 }
@@ -357,6 +370,9 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// The trait's pre-grab mask query cannot return an error. Consume its
+    /// status once in grab; direct grabs must perform their own pre-check.
+    mask_check: Cell<Option<Result<(), String>>>,
     /// Longest encoded frame edge in pixels (default `frame::MAX_EDGE`).
     max_edge: u32,
 }
@@ -389,8 +405,15 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            mask_check: Cell::new(None),
             max_edge: max_edge.unwrap_or(frame::MAX_EDGE).clamp(160, frame::MAX_EDGE),
         })
+    }
+
+    pub(crate) fn set_target(&mut self, target: TargetBinding) {
+        self.streams.clear();
+        self.mask_check.set(None);
+        self.target = Some(target);
     }
 
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
@@ -417,23 +440,24 @@ impl WinCapture {
 
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
         self.refresh_layout();
-        let m = *self
+        let (handle, rect) = self
             .monitors
             .get(display.wrapping_sub(1) as usize)
+            .map(|m| (m.handle, m.rect))
             .ok_or("capture: unknown display")?;
         let private = self.target.is_some();
         let key = -(display as isize);
         if !self.streams.contains_key(&key) {
             // SAFETY: a monitor handle from EnumDisplayMonitors.
             let interop = Self::interop().map_err(|e| annotate_runtime_error(e, private))?;
-            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(m.handle) }
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(handle) }
                 .map_err(err("monitor item"))
                 .map_err(|e| annotate_runtime_error(e, private))?;
             let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, private))?;
             self.streams.insert(key, stream);
         }
         let img = self.latest(key).map_err(|e| annotate_runtime_error(e, private))?;
-        Ok((img, m.rect))
+        Ok((img, rect))
     }
 
     /// The newest frame of the open stream `key`. A stream whose read failed
@@ -453,18 +477,25 @@ impl WinCapture {
             .ok_or_else(|| NO_FRAME.into())
     }
 
-    fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
-        let private = self.target.is_some();
+    fn read_private_window(&mut self, hwnd: isize) -> Result<frame::WindowRead, String> {
         if !self.streams.contains_key(&hwnd) {
-            // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let interop = Self::interop().map_err(|e| annotate_runtime_error(e, private))?;
-            let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(probe::hwnd(hwnd)) }
-                .map_err(err("window item"))
-                .map_err(|e| annotate_runtime_error(e, private))?;
-            let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, private))?;
+            let interop = Self::interop().map_err(|e| annotate_runtime_error(e, true))?;
+            // SAFETY: a top-level window handle of the bound target, checked above.
+            let item: Result<GraphicsCaptureItem, _> = unsafe { interop.CreateForWindow(probe::hwnd(hwnd)) };
+            let item = match item {
+                Ok(item) => item,
+                Err(e) => {
+                    return Ok(frame::WindowRead::Refused(annotate_runtime_error(
+                        err("window item")(e),
+                        true,
+                    )));
+                }
+            };
+            let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, true))?;
             self.streams.insert(hwnd, stream);
         }
-        self.latest(hwnd).map_err(|e| annotate_runtime_error(e, private))
+        let img = self.latest(hwnd).map_err(|e| annotate_runtime_error(e, true))?;
+        Ok(frame::WindowRead::Pixels(img.clone()))
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
@@ -497,7 +528,12 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 
 impl Capture for WinCapture {
     fn refresh(&mut self) {
+        self.mask_check.set(None);
         self.refresh_layout();
+        // Planning may skip grab altogether when the bound window goes away.
+        if let Some(target) = self.target {
+            self.streams.retain(|h, _| live_private_window(*h, target));
+        }
     }
 
     fn displays(&self) -> Vec<DisplayInfo> {
@@ -515,6 +551,18 @@ impl Capture for WinCapture {
             .collect()
     }
 
+    fn display_for_number(&self, number: u32) -> Option<u32> {
+        let wanted = format!(r"\\.\DISPLAY{number}");
+        if let Some(index) = self
+            .monitors
+            .iter()
+            .position(|m| m.device.eq_ignore_ascii_case(&wanted))
+        {
+            return Some(index as u32 + 1);
+        }
+        (number >= 1 && (number as usize) <= self.monitors.len()).then_some(number)
+    }
+
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         // Layout is refreshed by the session (refresh()) before this read
         // each capture cycle; never the startup layout (#748).
@@ -528,107 +576,318 @@ impl Capture for WinCapture {
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
-        probe::windows().into_iter().map(|(_, w)| w).collect()
+        if self.target.is_some() {
+            probe::windows_for_plan()
+        } else {
+            // Full-screen planning uses display bounds alone.
+            Vec::new()
+        }
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let Some(keep) = &plan.keep else {
-            // Full screen: the monitor, cropped to the plan's region.
-            let (img, rect) = self.monitor_stream(display)?;
-            let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
-            black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
-            return self.encode(img, None);
-        };
-        // Private mode: only the bound instance's own windows, each from its
-        // own capture item. Anything missing fails closed.
-        let target = self.target.ok_or("capture: Private mode without a bound target")?;
-        let windows = probe::windows();
-        // File Explorer: its folder windows, not the desktop and taskbars it
-        // also owns (public #3285), as UI Automation reads it.
+        let target = self.target;
+        let img = masked_grab(
+            plan,
+            self.mask_check.take(),
+            || match (target, &plan.keep) {
+                (None, None) if plan.target_pid.is_none() => {
+                    let (img, rect) = self.monitor_stream(display)?;
+                    frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)
+                }
+                (Some(target), Some(keep)) if plan.target_pid == Some(target.pid) => {
+                    self.private_image(target, plan.region, keep)
+                }
+                _ => Err("capture: plan does not match the bound target".into()),
+            },
+            fresh_vault_rects,
+        )
+        .inspect_err(|_| self.streams.clear())?;
+        self.encode(img, target)
+    }
+
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        self.password_manager_windows_for(None)
+    }
+
+    fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        match fresh_vault_rects(target_pid) {
+            Ok(rects) => {
+                self.mask_check.set(Some(Ok(())));
+                rects
+            }
+            Err(e) => {
+                self.mask_check.set(Some(Err(e)));
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl WinCapture {
+    fn private_image(&mut self, target: TargetBinding, region: [f64; 4], keep: &[[f64; 4]]) -> Result<Bgra, String> {
+        let windows = probe::fresh_windows();
+        // File Explorer's folder windows share a PID with the desktop and taskbars.
         let order = winlist::shared_windows(winlist::paint_order(&windows, target), |hwnd| {
             probe::class_name(probe::hwnd(hwnd))
         });
-        let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
+        let mut wanted = Vec::new();
+        let mut hwnds = Vec::new();
         for (hwnd, rect) in order {
-            // The app the window belongs to (a Store app frame: the app, not the frame host).
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-                return Err("capture: a window changed owner".into());
-            }
+            let before = wanted.len();
             for k in keep {
                 if let Some(part) = intersect(rect, *k) {
                     wanted.push((hwnd, rect, part));
                 }
             }
-        }
-        if wanted.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
-        }
-        // Close streams of windows that are gone; the monitor streams stay.
-        let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
-        self.streams.retain(|k, _| *k < 0 || live.contains(k));
-        // A secondary window Windows refuses a capture item for (0x80070057
-        // on Windows 10) is left out, not the whole frame (public #2538):
-        // frame::read_windows. Each window is read once per frame, in paint
-        // order; the largest is the main one.
-        let mut hwnds: Vec<isize> = Vec::new();
-        for (h, _, _) in &wanted {
-            if !hwnds.contains(h) {
-                hwnds.push(*h);
+            // EnumWindows visits each HWND once, even if several keep rects intersect it.
+            if wanted.len() != before {
+                hwnds.push(hwnd);
             }
         }
+        retain_private_streams(&mut self.streams, &hwnds);
+        // A refused secondary window is painted black in its place in the
+        // paint order (#2538). Refusal of the main window fails the frame.
         let main = wanted
             .iter()
             .max_by(|a, b| (a.1[2] * a.1[3]).total_cmp(&(b.1[2] * b.1[3])))
             .map(|w| w.0);
-        let private = self.target.is_some();
         let read = frame::read_windows(&hwnds, main, |hwnd| {
-            if !self.streams.contains_key(&hwnd) {
-                // SAFETY: a top-level window handle of the bound target, checked above.
-                let interop = Self::interop().map_err(|e| annotate_runtime_error(e, private))?;
-                let item: Result<GraphicsCaptureItem, _> = unsafe { interop.CreateForWindow(probe::hwnd(hwnd)) };
-                match item {
-                    Ok(item) => {
-                        let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, private))?;
-                        self.streams.insert(hwnd, stream);
-                    }
-                    // Asked again on the next frame (a menu may be gone by then).
-                    Err(e) => {
-                        return Ok(frame::WindowRead::Refused(annotate_runtime_error(
-                            err("window item")(e),
-                            private,
-                        )));
-                    }
-                }
-            }
-            let img = self.window_image(hwnd)?.clone();
-            // Checked again after the read: a Store frame can be handed to
-            // another app between the check above and the capture. Its pixels
-            // are dropped, never composited.
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+            let result = checked_read(|| live_private_window(hwnd, target), || self.read_private_window(hwnd))?;
+            if matches!(result, frame::WindowRead::Dropped) {
                 self.streams.remove(&hwnd);
-                return Ok(frame::WindowRead::Dropped);
             }
-            Ok(frame::WindowRead::Pixels(img))
+            Ok(result)
         })?;
         if read.iter().all(|(_, img)| img.is_none()) {
             return Err("capture: no window of the target app on screen".into());
         }
-        // A refused window is painted black in its place in the paint order,
-        // so the windows under it never show where it really sits.
-        let mut img = frame::composite_windows(plan.region, &wanted, &read);
-        let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
-        black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
-        self.encode(img, Some(target))
+        Ok(frame::composite_windows(region, &wanted, &read))
+    }
+}
+
+fn retain_private_streams<T>(streams: &mut HashMap<isize, T>, hwnds: &[isize]) {
+    let wanted: HashSet<_> = hwnds.iter().copied().collect();
+    streams.retain(|h, _| wanted.contains(h));
+}
+
+fn live_private_window(hwnd: isize, target: TargetBinding) -> bool {
+    // target_rect checks visibility, owner, process start and matches_bound_window.
+    probe::target_rect(probe::hwnd(hwnd), target).is_some()
+}
+
+// A previous item can take seconds to start. Check this HWND just before
+// opening or reusing its stream, then again after readback.
+fn checked_read(
+    mut live: impl FnMut() -> bool,
+    read: impl FnOnce() -> Result<frame::WindowRead, String>,
+) -> Result<frame::WindowRead, String> {
+    if !live() {
+        return Ok(frame::WindowRead::Dropped);
+    }
+    let image = read()?;
+    if !live() {
+        return Ok(frame::WindowRead::Dropped);
+    }
+    Ok(image)
+}
+
+fn fresh_vault_rects(target_pid: Option<u32>) -> Result<Vec<[f64; 4]>, String> {
+    let windows = probe::fresh_raw_windows()?;
+    Ok(vault_rects(
+        windows,
+        target_pid,
+        probe::image_path,
+        probe::title,
+        |hwnd| probe::matches_bound_window(probe::hwnd(hwnd)),
+    ))
+}
+
+fn vault_rects(
+    mut windows: Vec<winlist::RawWindow>,
+    target_pid: Option<u32>,
+    image_path: impl Fn(u32) -> Option<String>,
+    title: impl Fn(isize) -> String,
+    in_scope: impl Fn(isize) -> bool,
+) -> Vec<[f64; 4]> {
+    let mut paths = HashMap::new();
+    let mut unknown = Vec::new();
+    for w in windows.iter_mut().filter(|w| w.on_screen()) {
+        let pid = winlist::owner(w).0;
+        // A sibling outside the HWND binding cannot obscure a vault in
+        // the private composite, even when it has the same PID.
+        if target_pid == Some(pid) && !in_scope(w.hwnd) {
+            w.excluded_from_capture = true;
+        }
+        if paths.entry(pid).or_insert_with(|| image_path(pid)).is_none() {
+            unknown.push(w.rect());
+        }
+    }
+    let exe = |pid| paths.get(&pid).cloned().flatten();
+    let mut hide = winlist::password_manager_rects_for(&windows, target_pid, &exe, &title);
+    hide.extend(unknown);
+    hide
+}
+
+/// Keep the post-grab query strictly after the pixel read, even for two
+/// consecutive grabs inside the ordinary window-list cache interval.
+fn masked_grab(
+    plan: &CapturePlan,
+    pre_check: Option<Result<(), String>>,
+    grab: impl FnOnce() -> Result<Bgra, String>,
+    mut fresh: impl FnMut(Option<u32>) -> Result<Vec<[f64; 4]>, String>,
+) -> Result<Bgra, String> {
+    let mut hide = plan.hide.clone();
+    if plan.hide_password_managers && pre_check.transpose()?.is_none() {
+        hide.extend(fresh(plan.target_pid)?);
+    }
+    let mut img = grab()?;
+    if plan.hide_password_managers {
+        hide.extend(fresh(plan.target_pid)?);
+    }
+    // black_out clips every rectangle to the captured region.
+    black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+    Ok(img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> CapturePlan {
+        CapturePlan {
+            region: [0., 0., 3., 1.],
+            keep: None,
+            windows: None,
+            hide: Vec::new(),
+            target_pid: None,
+            hide_password_managers: true,
+        }
     }
 
-    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
-        probe::password_manager_windows()
+    fn pixels() -> Result<Bgra, String> {
+        Ok(Bgra {
+            width: 3,
+            height: 1,
+            data: vec![255; 12],
+        })
     }
 
-    fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
-        probe::password_manager_windows_for(target_pid)
+    fn window(hwnd: isize, left: i32) -> winlist::RawWindow {
+        winlist::RawWindow {
+            hwnd,
+            pid: 7,
+            visible: true,
+            bounds: [left, 0, left + 1, 1],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vault_appearing_during_readback_is_masked_alongside_the_pre_grab_vault() {
+        let grabbed = Cell::new(false);
+        let mut probes = Vec::new();
+        let img = masked_grab(
+            &plan(),
+            None,
+            || {
+                grabbed.set(true);
+                pixels()
+            },
+            |pid| {
+                probes.push(grabbed.get());
+                let vault = window(1, if grabbed.get() { 2 } else { 0 });
+                Ok(vault_rects(
+                    vec![vault],
+                    pid,
+                    |_| Some("Bitwarden.exe".into()),
+                    |_| String::new(),
+                    |_| true,
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(probes, [false, true]);
+        assert_eq!(img.data, [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn session_mask_is_retained_and_only_the_post_grab_probe_is_outstanding() {
+        let mut plan = plan();
+        plan.hide.push([0., 0., 1., 1.]);
+        let mut probes = 0;
+        let img = masked_grab(&plan, Some(Ok(())), pixels, |_| {
+            probes += 1;
+            Ok(vec![[2., 0., 1., 1.]])
+        })
+        .unwrap();
+        assert_eq!(probes, 1);
+        assert_eq!(img.data, [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn failed_pre_or_post_enumeration_never_returns_pixels() {
+        let failed = masked_grab(&plan(), Some(Err("pre".into())), || panic!("grab"), |_| panic!("post"));
+        assert_eq!(failed.unwrap_err(), "pre");
+        let failed = masked_grab(&plan(), Some(Ok(())), pixels, |_| Err("post".into()));
+        assert_eq!(failed.unwrap_err(), "post");
+    }
+
+    #[test]
+    fn disabled_masking_skips_both_probes() {
+        let plan = CapturePlan {
+            hide_password_managers: false,
+            ..plan()
+        };
+        let img = masked_grab(&plan, None, pixels, |_| panic!("unexpected probe")).unwrap();
+        assert_eq!(img.data, [255; 12]);
+    }
+
+    #[test]
+    fn unshared_sibling_cannot_cover_a_target_vault() {
+        let hidden = vault_rects(
+            vec![window(2, 1), window(1, 1)],
+            Some(7),
+            |_| Some("explorer.exe".into()),
+            |h| {
+                if h == 1 {
+                    "Credential Manager".into()
+                } else {
+                    "Folder".into()
+                }
+            },
+            |h| h == 1,
+        );
+        assert_eq!(hidden, [[1., 0., 1., 1.]]);
+    }
+
+    #[test]
+    fn unreadable_process_image_masks_its_window() {
+        let hidden = vault_rects(vec![window(1, 1)], None, |_| None, |_| String::new(), |_| true);
+        assert_eq!(hidden, [[1., 0., 1., 1.]]);
+    }
+
+    #[test]
+    fn stale_scope_prevents_opening_a_stream_or_returning_pixels_after_reparenting() {
+        let stale = checked_read(|| false, || panic!("opened an out-of-scope stream")).unwrap();
+        assert!(matches!(stale, frame::WindowRead::Dropped));
+        let bound = Cell::new(true);
+        let changed = checked_read(
+            || bound.get(),
+            || {
+                bound.set(false);
+                Ok(frame::WindowRead::Pixels(pixels()?))
+            },
+        )
+        .unwrap();
+        assert!(matches!(changed, frame::WindowRead::Dropped));
+    }
+
+    #[test]
+    fn private_streams_keep_only_the_root_and_live_popup_then_close_on_empty_scope() {
+        let mut streams = HashMap::from([(-1, ()), (10, ()), (11, ()), (12, ())]);
+        retain_private_streams(&mut streams, &[10, 12]);
+        assert_eq!(streams, HashMap::from([(10, ()), (12, ())]));
+        retain_private_streams(&mut streams, &[]);
+        assert!(streams.is_empty());
     }
 }

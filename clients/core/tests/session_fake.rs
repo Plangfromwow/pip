@@ -2018,11 +2018,29 @@ fn full_screen_drive_checks_each_pointer_line_against_its_frame() {
     assert_eq!(last, (newest, newest + 1 - KEEP_FRAMES as u32));
 }
 
-/// Private and Background mode keep input on the bound target (checked by
-/// the backend as before), and dry-run posts nothing: no frame layout is
-/// remembered or checked.
 #[test]
-fn only_full_screen_drive_checks_the_frame_layout() {
+fn windows_private_pointer_input_checks_its_bound_window_before_posting() {
+    for mode in [Mode::Drive, Mode::Background] {
+        let (mut c, mut brain, h) = session_with(mode, true, |cfg| {
+            cfg.drive_consent = true;
+            cfg.platform = Some("windows".into());
+        });
+        capture_frames(&mut c, &mut brain, 2);
+        assert_eq!(*h.frames_sent.borrow(), [(1, 1), (2, 1)]);
+        h.stale_frames.borrow_mut().push(1);
+        let click = |seq| json!([{"cmd_id": format!("c{seq}"), "line": "click 150 115", "frame_seq": seq}]);
+        let r = command(&mut brain, &mut c, click(1));
+        assert_eq!(r[0]["error"], "stale_target", "{mode:?}: {r:?}");
+        assert!(h.posted.borrow().is_empty());
+        let r = command(&mut brain, &mut c, click(2));
+        assert_eq!(r[0]["ok"], true, "{mode:?}: {r:?}");
+        assert_eq!(*h.frames_checked.borrow(), [1, 2]);
+        assert!(!h.posted.borrow().is_empty());
+    }
+}
+
+#[test]
+fn other_private_backends_and_dry_run_skip_frame_layout_checks() {
     for (mode, private) in [(Mode::Drive, true), (Mode::Background, true), (Mode::DryRun, false)] {
         let (mut c, mut brain, h) = session_with(mode, private, |cfg| cfg.drive_consent = true);
         assert!(c.capture_once().unwrap());

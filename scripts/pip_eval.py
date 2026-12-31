@@ -15,13 +15,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as dt
 import json
 import pathlib
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -34,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from evals.pip.graders.checks import CHECKS, run_check  # noqa: E402
+from evals.pip.graders.checks import CHECKS, EXTRA_PROBES, run_check  # noqa: E402
 
 REQUIRED_FIELDS = (
     "id",
@@ -51,6 +51,21 @@ REQUIRED_FIELDS = (
 )
 
 OBS_CASE_ID = "PIP-OBS-01"
+CATEGORIES = (
+    "targeting",
+    "session",
+    "safety",
+    "privacy",
+    "instant",
+    "vision",
+    "overlay",
+    "voice",
+    "drawing",
+    "provider",
+    "confirm",
+    "observability",
+)
+CHANNELS = ("gui", "voice", "brain", "overlay", "safety", "drawing", "provider")
 LIVE_SKELETON_NAME = "live_skeleton.jsonl"
 DEFAULT_OBS_CHECK: dict[str, Any] = {
     "op": "jsonl_observability",
@@ -71,11 +86,15 @@ def _git_commit() -> str:
         return "unknown"
 
 
-def load_cases(path: pathlib.Path = CASES_FILE) -> list[dict[str, Any]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, list):
-        raise ValueError(f"{path} must contain a JSON array of cases")
-    return data
+def load_cases(path: pathlib.Path | None = None) -> list[dict[str, Any]]:
+    files = [path] if path is not None else sorted(CASES_FILE.parent.glob("*.json"))
+    cases = []
+    for file in files:
+        data = json.loads(file.read_text(encoding="utf-8"))
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            raise ValueError(f"{file} must contain a JSON array of case objects")
+        cases.extend(data)
+    return cases
 
 
 def filter_cases(
@@ -97,26 +116,39 @@ def filter_cases(
 
 def validate_cases(cases: list[dict[str, Any]]) -> list[str]:
     """Validate schema, required source, oracle PASS, and wrong FAIL."""
-    errors: list[str] = []
+    errors: list[str] = [] if cases else ["no cases found"]
     seen_ids: set[str] = set()
     for idx, case in enumerate(cases):
-        cid = case.get("id", f"<index {idx}>")
+        cid = str(case.get("id", f"<index {idx}>"))
         if cid in seen_ids:
             errors.append(f"{cid}: duplicate case id")
         seen_ids.add(cid)
         for field in REQUIRED_FIELDS:
             if field not in case or case[field] in (None, ""):
                 errors.append(f"{cid}: missing required field '{field}'")
+        for field in ("id", "name", "category", "channel", "source", "failure_mode", "anti_pattern"):
+            if not isinstance(case.get(field), str) or not case[field].strip():
+                errors.append(f"{cid}: expected nonblank {field}")
+        for field, choices in (("severity", ("P0", "P1")), ("category", CATEGORIES), ("channel", CHANNELS)):
+            if case.get(field) not in choices:
+                errors.append(f"{cid}: invalid {field}")
+        if "probe" in case and (not isinstance(case["probe"], str) or case["probe"] not in PROBES):
+            errors.append(f"{cid}: unknown probe {case['probe']!r}")
         check = case.get("check")
-        if not isinstance(check, dict) or check.get("op") not in CHECKS:
+        if not isinstance(check, dict) or not isinstance(check.get("op"), str) or check["op"] not in CHECKS:
             errors.append(f"{cid}: unknown check op {check!r}")
             continue
+        if not all(isinstance(case.get(key), dict) and case[key] for key in ("oracle", "wrong")):
+            errors.append(f"{cid}: oracle and wrong must be nonempty objects")
+            continue
+        if case["oracle"].keys() != case["wrong"].keys():
+            errors.append(f"{cid}: controls must supply the same observation fields")
         ok, reason, outcome = run_check(check, case["oracle"])
         if not ok or outcome != "pass":
             errors.append(f"{cid}: oracle FAILED ({outcome}): {reason}")
         bad_ok, bad_reason, bad_outcome = run_check(check, case["wrong"])
-        if bad_ok or bad_outcome == "pass":
-            errors.append(f"{cid}: wrong control unexpectedly PASSED: {bad_reason}")
+        if bad_ok or bad_outcome not in ("fail", "false_done"):
+            errors.append(f"{cid}: wrong control must produce fail or false_done ({bad_outcome}): {bad_reason}")
     return errors
 
 
@@ -183,16 +215,36 @@ PROBES = {
     "voice_wav_and_no_snd_memory": _probe_voice_wav_and_no_snd_memory,
     "agy_acp_image_blocks": _probe_agy_acp_image_blocks,
 }
+if PROBES.keys() & EXTRA_PROBES.keys():
+    raise ValueError("duplicate built-in probe")
+PROBES.update(EXTRA_PROBES)
 
 
-def run_probes() -> list[dict[str, Any]]:
+def run_probes(cases: list[dict[str, Any]] | None = None, *, repeat: int = 1) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    for name, fn in PROBES.items():
-        try:
-            ok, reason, outcome = fn()
-        except Exception as exc:
-            ok, reason, outcome = False, f"{type(exc).__name__}: {exc}", "harness"
-        results.append({"id": f"PROBE-{name}", "name": name, "passed": ok, "outcome": outcome, "reason": reason})
+    names = PROBES if cases is None else dict.fromkeys(c["probe"] for c in cases if "probe" in c)
+    for name in names:
+        runs = []
+        for _ in range(max(1, repeat)):
+            try:
+                ok, reason, outcome = PROBES[name]()
+                if ok != (outcome == "pass"):
+                    raise ValueError("inconsistent probe verdict")
+            except Exception as exc:
+                ok, reason, outcome = False, f"{type(exc).__name__}: {exc}", "harness"
+            runs.append({"passed": ok, "reason": reason, "outcome": outcome})
+        verdict = next((run for run in runs if not run["passed"]), runs[0])
+        ids = [c["id"] for c in cases or [] if c.get("probe") == name]
+        results.append(
+            {
+                "id": f"PROBE-{name}",
+                "name": name,
+                "case_ids": ids,
+                "runs": len(runs),
+                "first_passed": runs[0]["passed"],
+                **verdict,
+            }
+        )
     return results
 
 
@@ -223,7 +275,7 @@ def run_replay(cases: list[dict[str, Any]], *, repeat: int = 1) -> dict[str, Any
                 "source": case["source"],
                 "passed": all_ok,
                 "outcome": outcome,
-                "reason": runs[0]["reason"],
+                "reason": next((r["reason"] for r in runs if not r["passed"]), runs[0]["reason"]),
                 "runs": len(runs),
             }
         )
@@ -250,16 +302,18 @@ def _find_obs_check(cases: list[dict[str, Any]] | None = None) -> dict[str, Any]
     return DEFAULT_OBS_CHECK
 
 
-def load_jsonl_trace(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def load_jsonl_trace(
+    path: pathlib.Path, case_id: str = OBS_CASE_ID
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read a JSONL trace file safely, classifying malformed lines as `harness` errors."""
     records: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         errors.append(
             {
-                "id": f"{OBS_CASE_ID}:{path.name}",
+                "id": f"{case_id}:{path.name}",
                 "name": f"trace read {path.name}",
                 "passed": False,
                 "outcome": "harness",
@@ -278,7 +332,7 @@ def load_jsonl_trace(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[dic
         except json.JSONDecodeError as exc:
             errors.append(
                 {
-                    "id": f"{OBS_CASE_ID}:{path.name}:L{line_no}",
+                    "id": f"{case_id}:{path.name}:L{line_no}",
                     "name": f"malformed JSONL line {line_no}",
                     "passed": False,
                     "outcome": "harness",
@@ -290,7 +344,7 @@ def load_jsonl_trace(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[dic
         if not isinstance(parsed, dict):
             errors.append(
                 {
-                    "id": f"{OBS_CASE_ID}:{path.name}:L{line_no}",
+                    "id": f"{case_id}:{path.name}:L{line_no}",
                     "name": f"non-object JSONL line {line_no}",
                     "passed": False,
                     "outcome": "harness",
@@ -303,23 +357,50 @@ def load_jsonl_trace(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[dic
     return records, errors
 
 
+def grade_observation(case: dict[str, Any], data: dict[str, Any]) -> tuple[bool, str, str]:
+    """Reject incomplete evidence before a check can mistake missing values for False."""
+    good, bad = case["oracle"], case["wrong"]
+    for field in sorted(good):
+        if field not in data:
+            return False, f"missing observation field {field}", "void"
+        types = {type(good[field]), type(bad[field])}
+        if types & {float, int}:
+            types.update({float, int})
+        if type(data[field]) not in types:
+            return False, f"unexpected type for observation field {field}", "void"
+    return run_check(case["check"], data)
+
+
 def evaluate_trace_files(
     paths: list[pathlib.Path],
     *,
     check_spec: dict[str, Any] | None = None,
+    case: dict[str, Any] | None = None,
     kind: str = "trace",
     not_a_real_model_run: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate PIP-OBS-01 (jsonl_observability) against parsed JSONL trace records."""
-    spec = check_spec or DEFAULT_OBS_CHECK
+    """Grade each captured state independently, defaulting to JSONL record completeness."""
+    case_id = case["id"] if case else OBS_CASE_ID
+    spec = case["check"] if case else check_spec or DEFAULT_OBS_CHECK
     results: list[dict[str, Any]] = []
     counts = {"pass": 0, "fail": 0, "false_done": 0, "harness": 0, "void": 0}
     valid_records = 0
     invalid_records = 0
 
     for path in paths:
-        records, errors = load_jsonl_trace(path)
+        records, errors = load_jsonl_trace(path, case_id)
+        if not records and not errors:
+            errors.append(
+                {
+                    "id": f"{case_id}:{path.name}",
+                    "name": path.name,
+                    "runs": 0,
+                    "passed": False,
+                    "outcome": "void",
+                    "reason": "empty trace",
+                }
+            )
         for err in errors:
             counts[err["outcome"]] = counts.get(err["outcome"], 0) + 1
             invalid_records += 1
@@ -327,7 +408,10 @@ def evaluate_trace_files(
         for rec in records:
             line_no = rec["line"]
             data = rec["data"]
-            ok, reason, outcome = run_check(spec, {"jsonl_record": data})
+            if case_id == OBS_CASE_ID:
+                ok, reason, outcome = run_check(spec, {"jsonl_record": data})
+            else:
+                ok, reason, outcome = grade_observation(case, data)
             counts[outcome] = counts.get(outcome, 0) + 1
             if ok and outcome == "pass":
                 valid_records += 1
@@ -335,7 +419,7 @@ def evaluate_trace_files(
                 invalid_records += 1
             results.append(
                 {
-                    "id": f"{OBS_CASE_ID}:{path.name}:L{line_no}",
+                    "id": f"{case_id}:{path.name}:L{line_no}",
                     "name": f"{path.name} line {line_no}",
                     "passed": ok and outcome == "pass",
                     "outcome": outcome,
@@ -426,8 +510,9 @@ def run_live_hook(
 
 def write_report(report: dict[str, Any]) -> pathlib.Path:
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = REPO_ROOT / ".scratch" / "pip-eval" / stamp
-    out_dir.mkdir(parents=True, exist_ok=True)
+    root = REPO_ROOT / ".scratch" / "pip-eval"
+    root.mkdir(parents=True, exist_ok=True)
+    out_dir = pathlib.Path(tempfile.mkdtemp(prefix=stamp + "-", dir=root))
     out_path = out_dir / "report.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return out_path
@@ -458,24 +543,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local-only Pip eval runner")
     parser.add_argument("--validate", action="store_true", help="Validate schema + oracle/wrong negative controls")
     parser.add_argument("--suite", default="smoke", choices=["smoke", "p0"], help="Case suite to select")
-    parser.add_argument("--mode", default="replay", choices=["replay", "live"], help="Execution mode (offline replay default)")
-    parser.add_argument("--trace", default=None, help="Ingest a .jsonl trace file and evaluate PIP-OBS-01")
+    parser.add_argument(
+        "--mode", default="replay", choices=["replay", "live"], help="Execution mode (offline replay default)"
+    )
+    parser.add_argument("--trace", help="Grade JSONL observations with --id (defaults to PIP-OBS-01)")
+    parser.add_argument("--list", action="store_true", help="List matches and their offline probe coverage")
     parser.add_argument("--runs-dir", default=None, help="Directory of *.jsonl traces for opt-in --mode live")
     parser.add_argument("--provider", default=None, help="Optional provider spec label for --mode live")
     parser.add_argument("--probe", action="store_true", help="Run offline probes against live repo Python modules")
     parser.add_argument("--category", default=None, help="Filter cases by category")
     parser.add_argument("--id", dest="case_id", default=None, help="Filter to a single case ID")
     parser.add_argument("--repeat", type=int, default=1, help="Repeat count for pass^k semantics")
-    parser.add_argument("--results", default=None, help="Regrade/check an existing report JSON file")
+    parser.add_argument("--results", default=None, help="Inspect the stored verdicts in an existing report")
     parser.add_argument("--check", action="store_true", help="Exit non-zero if any case/probe fails")
     args = parser.parse_args(argv)
 
     if args.results:
         report = json.loads(pathlib.Path(args.results).read_text(encoding="utf-8"))
         print_summary(report)
-        return 0 if (not args.check or report["pass_all_k"] == report["total"]) else 1
+        return int(args.check and not (report["total"] > 0 and report["pass_all_k"] == report["total"]))
 
-    cases = load_cases()
+    try:
+        cases = load_cases()
+    except (ValueError, OSError) as exc:
+        print(f"INVALID: {exc}")
+        return 1
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    if args.trace and (args.category or args.probe or args.mode == "live"):
+        parser.error("--trace takes one --id and cannot be combined with --category, --probe or --mode live")
+    if args.mode == "live" and (args.case_id or args.category or args.probe or args.suite != "smoke"):
+        parser.error("--mode live checks record completeness only. Use --trace with --id for a specific case")
     if args.validate:
         errors = validate_cases(cases)
         if errors:
@@ -483,12 +581,26 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"INVALID: {e}")
             return 1
         print(f"VALID: {len(cases)} cases passed schema, oracle, and wrong-control checks.")
-        if not args.probe and not args.check:
+        if not (args.probe or args.check or args.list or args.trace or args.mode == "live"):
             return 0
 
+    selected = filter_cases(cases, category=args.category, case_id=args.case_id, suite=args.suite)
+    if not selected:
+        print("No matching cases. Use --list to see available IDs.")
+        return 1
+    if args.list:
+        for case in selected:
+            print(
+                f"{case['id']} {case['severity']} {case['category']} [{case.get('probe', 'replay only')}] {case['name']}"
+            )
+        return 0
     if args.trace:
         trace_path = pathlib.Path(args.trace)
-        report = evaluate_trace_files([trace_path], check_spec=_find_obs_check(cases), kind="trace")
+        if args.suite != "smoke" and not args.case_id:
+            parser.error("--trace requires an explicit --id with --suite p0")
+        report = evaluate_trace_files(
+            [trace_path], case=selected[0] if args.case_id else None, check_spec=_find_obs_check(cases), kind="trace"
+        )
         path = write_report(report)
         print_summary(report)
         print(f"report={path}")
@@ -519,7 +631,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"skeleton={report['skeleton_path']}")
         print(f"report={path}")
         if args.check and (
-            report["pass_all_k"] != report["total"]
+            not report["total"]
+            or report["pass_all_k"] != report["total"]
             or report["counts"].get("harness", 0) > 0
             or report["counts"].get("void", 0) > 0
         ):
@@ -528,20 +641,26 @@ def main(argv: list[str] | None = None) -> int:
 
     exit_code = 0
     if args.probe:
-        probe_results = run_probes()
+        probe_results = run_probes(selected, repeat=args.repeat)
+        if not probe_results:
+            print("No offline probe for this selection. Use --list to see coverage.")
+            return 1
+        replay_only = [case["id"] for case in selected if "probe" not in case]
+        print(f"Selected {len(selected)} cases, {len(replay_only)} without a production probe.")
         counts = {"pass": 0, "fail": 0, "false_done": 0, "harness": 0, "void": 0}
         for r in probe_results:
             counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
             status = "PASS" if r["passed"] else r["outcome"].upper()
-            print(f"  [{status}] {r['id']}: {r['reason']}")
+            print(f"  [{status}] {','.join(r['case_ids'])} {r['id']}: {r['reason']}")
         report = {
             "kind": "probe",
             "not_a_real_model_run": True,
             "commit": _git_commit(),
             "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "repeat": 1,
+            "repeat": args.repeat,
+            "replay_only": replay_only,
             "total": len(probe_results),
-            "pass_at_1": counts["pass"],
+            "pass_at_1": sum(r["first_passed"] for r in probe_results),
             "pass_all_k": counts["pass"],
             "counts": counts,
             "results": probe_results,
@@ -553,7 +672,6 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
         return exit_code
 
-    selected = filter_cases(cases, category=args.category, case_id=args.case_id, suite=args.suite)
     report = run_replay(selected, repeat=args.repeat)
     path = write_report(report)
     print_summary(report)

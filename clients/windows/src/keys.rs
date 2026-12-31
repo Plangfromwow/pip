@@ -824,7 +824,7 @@ mod tests {
         // DY > 0 down and DX > 0 right. 40 px are a line and 120 px (the
         // brain's NOTCH_PX) one notch of WHEEL_DELTA; the wheel's positive
         // deltas scroll up and right.
-        use crate::background::{Msg, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, messages};
+        use crate::background::{Msg, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, messages};
         use freefall_client_core::lines::parse;
         use freefall_client_core::plan::{Mapping, plan};
 
@@ -871,16 +871,30 @@ mod tests {
         // Background mode posts the same deltas.
         assert_eq!(
             messages(&planned("scroll 10 10 0 360")).unwrap(),
-            [Msg::Wheel {
-                msg: WM_MOUSEWHEEL,
-                x: 10.5,
-                y: 10.5,
-                delta: -360
-            }]
+            [
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 10.5,
+                    y: 10.5,
+                    wparam: 0
+                },
+                Msg::Wheel {
+                    msg: WM_MOUSEWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: -360
+                },
+            ]
         );
         assert_eq!(
             messages(&planned("scroll 10 10 80 -120")).unwrap(),
             [
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 10.5,
+                    y: 10.5,
+                    wparam: 0
+                },
                 Msg::Wheel {
                     msg: WM_MOUSEWHEEL,
                     x: 10.5,

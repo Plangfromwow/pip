@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -14,21 +15,26 @@ _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
+from freefall.commands import NORM1000
 from freefall.providers import ProviderError, get_provider
 from freefall.providers.agy import (
     AgyProvider,
     _COMPACT_FREEFALL_SYSTEM,
     _compact_user_text,
     _format_prompt,
+    _split_prompt_parts,
+    build_acp_command,
     build_command,
     build_stream_command,
     close_all,
     find_agy_bin,
+    format_acp_prompt_blocks,
     format_ndjson_input,
+    parse_acp_message,
     parse_agy_output,
     parse_stream_json_line,
 )
-from freefall.types import Message
+from freefall.types import Frame, Message
 
 
 class _FakeProcess:
@@ -272,15 +278,16 @@ class TestAgyProvider(unittest.TestCase):
     def test_format_prompt_lightweight_compact_and_press_hint(self) -> None:
         messages = [
             Message(role="system", content="You are an assistant."),
-            Message(role="user", content="first old message"),
-            Message(role="assistant", content="old reply"),
+            Message(role="user", content="first anchor message"),
+            Message(role="assistant", content="anchor reply"),
             Message(role="user", content="latest task"),
         ]
         prompt = _format_prompt(messages, ())
         self.assertIn("You are an assistant.", prompt)
         self.assertIn("press #N", prompt)
+        self.assertIn("first anchor message", prompt)
+        self.assertIn("anchor reply", prompt)
         self.assertIn("latest task", prompt)
-        self.assertNotIn("first old message", prompt)
         self.assertNotIn("FRAMES", prompt)
 
         already_hinted = [
@@ -337,7 +344,7 @@ class TestAgyProvider(unittest.TestCase):
             ]
         )
 
-        provider = AgyProvider("gemini-helium-low", agy_bin="agy", warm=True)
+        provider = AgyProvider("gemini-helium-low", agy_bin="agy", warm=True, use_acp=False)
 
         async def _run_two_turns() -> tuple[list[str], list[str]]:
             out1 = [
@@ -381,7 +388,7 @@ class TestAgyProvider(unittest.TestCase):
             ),
             returncode=0,
         )
-        provider = AgyProvider("gemini-helium", agy_bin="agy", warm=True)
+        provider = AgyProvider("gemini-helium", agy_bin="agy", warm=True, use_acp=False)
 
         async def _run() -> list[str]:
             return [chunk async for chunk in provider.stream([Message(role="user", content="go")])]
@@ -594,7 +601,7 @@ class TestAgyProvider(unittest.TestCase):
             ]
         )
         second_proc = _FakePersistentProcess(turns=[])
-        provider = AgyProvider("gemini-helium", agy_bin="agy", warm=True, max_worker_turns=1)
+        provider = AgyProvider("gemini-helium", agy_bin="agy", warm=True, use_acp=False, max_worker_turns=1)
 
         async def _run() -> list[str]:
             out = [
@@ -713,6 +720,349 @@ class TestAgyProvider(unittest.TestCase):
             with self.assertRaises(ProviderError) as ctx:
                 asyncio.run(_run())
         self.assertIn("model unavailable", str(ctx.exception))
+
+
+class _FakeAcpProcess:
+    """Simulates a live `agy acp --stdio --sandbox` JSON-RPC process."""
+
+    def __init__(
+        self,
+        prompt_responses: list[tuple[list[dict], dict | None]] | None = None,
+        *,
+        stderr_lines: list[bytes] | None = None,
+        fail_init: bool = False,
+        session_id: str = "sess-123",
+    ) -> None:
+        self._prompt_responses = list(prompt_responses or [])
+        self._fail_init = fail_init
+        self._session_id = session_id
+        self.stdout = _FakeStreamReader()
+        self.stderr = _FakeStreamReader()
+        for err in stderr_lines or []:
+            self.stderr.push(err)
+        self.stderr.push(b"")
+        self.stdin = _FakeStdin(self._handle_write)
+        self.returncode: int | None = None
+        self.pid = 88888
+        self.killed = False
+        self.requests: list[dict] = []
+
+    def _emit(self, obj: dict) -> None:
+        self.stdout.push((json.dumps(obj) + "\n").encode("utf-8"))
+
+    def _handle_write(self, data: bytes) -> None:
+        for raw in data.decode("utf-8").splitlines():
+            if not raw.strip():
+                continue
+            req = json.loads(raw)
+            self.requests.append(req)
+            method = req.get("method")
+            req_id = req.get("id")
+            if method == "initialize":
+                if self._fail_init:
+                    self.returncode = 1
+                    self.stdout.push(b"")
+                    return
+                self._emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {
+                                "promptCapabilities": {"image": True, "audio": True},
+                            },
+                        },
+                    }
+                )
+            elif method == "session/new":
+                self._emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"sessionId": self._session_id},
+                    }
+                )
+            elif method == "session/set_model":
+                self._emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "session/prompt":
+                if not self._prompt_responses:
+                    self.returncode = 0
+                    self.stdout.push(b"")
+                    return
+                notifs, final_result = self._prompt_responses.pop(0)
+                for n in notifs:
+                    self._emit(n)
+                if final_result is not None:
+                    resp = {"jsonrpc": "2.0", "id": req_id, **final_result}
+                    self._emit(resp)
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+        self.stdout.push(b"")
+
+    async def wait(self) -> int:
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+class TestAgyAcp(unittest.TestCase):
+    def tearDown(self) -> None:
+        asyncio.run(close_all())
+
+    def test_supports_images_and_gemini_norm1000(self) -> None:
+        self.assertTrue(AgyProvider.supports_images)
+        gemini = AgyProvider("gemini-helium-low")
+        self.assertTrue(gemini.supports_images)
+        self.assertEqual(getattr(gemini, "coordinate_space", None), NORM1000)
+
+        other = AgyProvider("claude-sonnet-4")
+        self.assertTrue(other.supports_images)
+        self.assertIsNone(getattr(other, "coordinate_space", None))
+
+    def test_compact_system_includes_move_and_drag(self) -> None:
+        self.assertIn("move X Y", _COMPACT_FREEFALL_SYSTEM)
+        self.assertIn("drag X1 Y1 X2 Y2", _COMPACT_FREEFALL_SYSTEM)
+
+    def test_build_acp_command(self) -> None:
+        self.assertEqual(
+            build_acp_command("agy"),
+            ["agy", "acp", "--stdio", "--sandbox", "--include-default-customizations=false"],
+        )
+        self.assertEqual(
+            build_acp_command("C:\\bin\\agy.exe", include_default_customizations=True),
+            ["C:\\bin\\agy.exe", "acp", "--stdio", "--sandbox"],
+        )
+
+    def test_format_acp_prompt_blocks_with_inline_images(self) -> None:
+        jpeg_bytes = b"\xff\xd8\xff\xe0fakejpeg"
+        frame = Frame(jpeg=jpeg_bytes, width=1280, height=720, t=1.0, label="display 1")
+        blocks = format_acp_prompt_blocks("click search", [frame])
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0], {"type": "text", "text": "click search"})
+        self.assertEqual(blocks[1]["type"], "image")
+        self.assertEqual(blocks[1]["mimeType"], "image/jpeg")
+        self.assertEqual(blocks[1]["data"], base64.b64encode(jpeg_bytes).decode("ascii"))
+
+    def test_parse_acp_message_shapes(self) -> None:
+        # agent_message_chunk delta
+        delta_msg = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "press #3\n"},
+                    "messageId": "step-1",
+                },
+            },
+        }
+        self.assertEqual(parse_acp_message(delta_msg), ("press #3\n", None, None, False, None))
+
+        # usage_update notification
+        usage_msg = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "_meta": {"antigravity": {"turnUsage": {"inputTokens": 500, "outputTokens": 12}}},
+                },
+            },
+        }
+        self.assertEqual(parse_acp_message(usage_msg), (None, 500, 12, False, None))
+
+        # Final RPC result with usage
+        result_msg = {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 510, "outputTokens": 14, "thoughtTokens": 5},
+            },
+        }
+        self.assertEqual(parse_acp_message(result_msg), (None, 510, 14, True, None))
+
+        # JSON-RPC error
+        err_msg = {"jsonrpc": "2.0", "id": 4, "error": {"code": -32000, "message": "boom"}}
+        self.assertEqual(parse_acp_message(err_msg), (None, None, None, True, "boom"))
+
+        # Ignored notification
+        other_msg = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": {"sessionUpdate": "available_commands_update"}},
+        }
+        self.assertEqual(parse_acp_message(other_msg), (None, None, None, False, None))
+
+    def test_split_prompt_parts_preserves_anchor_context_and_omits_text_image_summary(self) -> None:
+        frame = Frame(jpeg=b"abc", width=1280, height=720, t=0.5, label="screen 1")
+        msgs = [
+            Message(role="system", content="You are Freefall."),
+            Message(role="user", content="Task: search\n#1 field \"Search\" @100,100"),
+            Message(role="assistant", content='type #1 "cats"'),
+            Message(role="user", content="Turn 2 diff: +#2 button \"Go\" @200,100"),
+        ]
+        sys_txt, user_txt = _split_prompt_parts(msgs, [frame], include_image_summary=False)
+        self.assertIn("You are Freefall.", sys_txt)
+        self.assertIn('#1 field "Search"', user_txt)
+        self.assertIn('type #1 "cats"', user_txt)
+        self.assertIn("Turn 2 diff", user_txt)
+        self.assertNotIn("does not attach image bytes", user_txt)
+
+        _, user_with_summary = _split_prompt_parts(msgs, [frame], include_image_summary=True)
+        self.assertIn("does not attach image bytes", user_with_summary)
+
+    def test_acp_persistent_worker_streams_with_images_and_reuses_session(self) -> None:
+        frame = Frame(jpeg=b"\xff\xd8img", width=1280, height=720, t=1.0, label="main")
+        fake_acp = _FakeAcpProcess(
+            prompt_responses=[
+                (
+                    [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-123",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": "click "},
+                                },
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-123",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": "500 300\n"},
+                                },
+                            },
+                        },
+                    ],
+                    {
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": {"inputTokens": 1200, "outputTokens": 15},
+                        }
+                    },
+                ),
+                (
+                    [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-123",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": 'done "ok"'},
+                                },
+                            },
+                        },
+                    ],
+                    {
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": {"inputTokens": 450, "outputTokens": 8},
+                        }
+                    },
+                ),
+            ]
+        )
+
+        provider = AgyProvider("gemini-helium-low", agy_bin="agy", use_acp=True)
+
+        async def _run() -> tuple[list[str], list[str]]:
+            out1 = [
+                c
+                async for c in provider.stream(
+                    [Message(role="system", content="You are an assistant."), Message(role="user", content="turn 1")],
+                    images=[frame],
+                )
+            ]
+            out2 = [
+                c
+                async for c in provider.stream(
+                    [Message(role="system", content="You are an assistant."), Message(role="user", content="turn 2")],
+                    images=[frame],
+                )
+            ]
+            return out1, out2
+
+        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_acp)) as mock_exec:
+            out1, out2 = asyncio.run(_run())
+
+        self.assertEqual(mock_exec.call_count, 1)
+        self.assertEqual(out1, ["click ", "500 300\n"])
+        self.assertEqual(out2, ['done "ok"'])
+        self.assertEqual(provider.timing.input_tokens, 450)
+        self.assertEqual(provider.timing.output_tokens, 8)
+
+        methods = [r["method"] for r in fake_acp.requests]
+        self.assertEqual(methods, ["initialize", "session/new", "session/set_model", "session/prompt", "session/prompt"])
+        self.assertEqual(fake_acp.requests[2]["params"]["modelId"], "gemini-helium-low")
+
+        p1_blocks = fake_acp.requests[3]["params"]["prompt"]
+        self.assertEqual(p1_blocks[0]["type"], "text")
+        self.assertIn("[SYSTEM]", p1_blocks[0]["text"])
+        self.assertEqual(p1_blocks[1]["type"], "image")
+        self.assertEqual(p1_blocks[1]["mimeType"], "image/jpeg")
+        self.assertEqual(p1_blocks[1]["data"], base64.b64encode(b"\xff\xd8img").decode("ascii"))
+
+        p2_blocks = fake_acp.requests[4]["params"]["prompt"]
+        self.assertNotIn("[SYSTEM]", p2_blocks[0]["text"])
+        self.assertIn("turn 2", p2_blocks[0]["text"])
+
+    def test_acp_falls_back_to_single_shot_when_acp_cannot_init(self) -> None:
+        bad_acp = _FakeAcpProcess(fail_init=True, stderr_lines=[b"acp unsupported\n"])
+        good_single = _FakeProcess(
+            stdout=json.dumps({"response": "fallback ok", "usage": {"input_tokens": 7, "output_tokens": 2}}).encode(
+                "utf-8"
+            ),
+            returncode=0,
+        )
+        provider = AgyProvider("gemini-helium", agy_bin="agy", use_acp=True, warm=False)
+
+        async def _run() -> list[str]:
+            return [c async for c in provider.stream([Message(role="user", content="go")])]
+
+        with patch("asyncio.create_subprocess_exec", new=AsyncMock(side_effect=[bad_acp, good_single])) as mock_exec:
+            out = asyncio.run(_run())
+
+        self.assertEqual(out, ["fallback ok"])
+        self.assertEqual(mock_exec.call_count, 2)
+        self.assertEqual(mock_exec.call_args_list[0].args[1], "acp")
+        self.assertEqual(mock_exec.call_args_list[1].args[1], "--print")
+
+    def test_acp_env_opt_out(self) -> None:
+        with patch.dict(os.environ, {"FREEFALL_AGY_ACP": "0"}, clear=False):
+            provider = AgyProvider("gemini-helium", agy_bin="agy")
+            self.assertFalse(provider._use_acp())
+        with patch.dict(os.environ, {"FREEFALL_AGY_ACP": "1"}, clear=False):
+            provider = AgyProvider("gemini-helium", agy_bin="agy")
+            self.assertTrue(provider._use_acp())
+
+    def test_acp_sign_in_error_raises_provider_error(self) -> None:
+        bad_acp = _FakeAcpProcess(
+            fail_init=True,
+            stderr_lines=[b"Error: authentication required. Run 'agy login'\n"],
+        )
+        provider = AgyProvider("gemini-helium", agy_bin="agy", use_acp=True, warm=False)
+
+        async def _run() -> list[str]:
+            return [c async for c in provider.stream([Message(role="user", content="go")])]
+
+        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=bad_acp)):
+            with self.assertRaises(ProviderError) as ctx:
+                asyncio.run(_run())
+        self.assertIn("agy login", str(ctx.exception))
 
 
 if __name__ == "__main__":

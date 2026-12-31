@@ -63,24 +63,28 @@ pub struct PhraseConfig {
 
 impl Default for PhraseConfig {
     fn default() -> Self {
-        Self {
-            wake_phrases: vec![
-                "hey pip".to_string(),
-                "hi pip".to_string(),
-                "ok pip".to_string(),
-                "okay pip".to_string(),
-            ],
-            sleep_phrases: vec![
-                "go to sleep pip".to_string(),
-                "pip go to sleep".to_string(),
-                "sleep pip".to_string(),
-            ],
-            cooldown: Duration::from_millis(1200),
-        }
+        Self::for_name("pip")
     }
 }
 
 impl PhraseConfig {
+    pub fn for_name(name: &str) -> Self {
+        Self {
+            wake_phrases: vec![
+                format!("hey {name}"),
+                format!("hi {name}"),
+                format!("ok {name}"),
+                format!("okay {name}"),
+            ],
+            sleep_phrases: vec![
+                format!("go to sleep {name}"),
+                format!("{name} go to sleep"),
+                format!("sleep {name}"),
+            ],
+            cooldown: Duration::from_millis(1200),
+        }
+    }
+
     /// Creates a config using normalized copies of the provided phrases.
     pub fn new(
         wake_phrases: impl IntoIterator<Item = impl AsRef<str>>,
@@ -448,6 +452,17 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(vc.state(), VoiceState::Asleep);
         assert_eq!(vc.overlay(), OverlayIndicator::Hidden);
+    }
+
+    #[test]
+    fn profile_name_replaces_wake_and_sleep_phrases() {
+        let mut vc = VoiceController::new(PhraseConfig::for_name("nova"));
+        let now = Instant::now();
+        assert!(vc.process_transcript_at("hey pip", now).is_empty());
+        let events = vc.process_transcript_at("Hey Nova, click save", t(now, 2000));
+        assert!(events.contains(&VoiceEvent::Command("click save".to_string())));
+        vc.process_transcript_at("sleep nova", t(now, 4000));
+        assert_eq!(vc.state(), VoiceState::Asleep);
     }
 
     #[test]

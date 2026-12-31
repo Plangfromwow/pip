@@ -182,11 +182,8 @@ fn leaves_field_then_types(line: &Line) -> bool {
 
 /// Frames a pointer line can still name. Frames go out up to 4 times a
 /// second and a model can think for a minute, so a click planned on any of
-/// these still maps (public #2741). Only a mapping is kept (about 40 bytes a
-/// frame). In full-screen Drive mode the input backend checks that the window
-/// and control under the point are still the ones of that frame before it
-/// clicks (`Input::check_frame`); Private and Background mode stay on the
-/// bound target.
+/// these still maps (public #2741). The input backend can also check whether
+/// the target under a point is still the one from the frame (`Input::check_frame`).
 pub const KEEP_FRAMES: usize = 256;
 /// Frames keys and text into a password field may still name: the newest 16,
 /// as before KEEP_FRAMES was raised. Credentials are only typed against a
@@ -246,6 +243,44 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// Pending interactive confirmation awaiting `APPROVE <id>` / `DENY <id>`
+/// (or expiry) in a stdin-driven client session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConfirm {
+    pub confirm_id: String,
+    pub summary: String,
+    pub deadline: Instant,
+}
+
+fn sanitize_overlay_token(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
+fn sanitize_overlay_summary(text: &str) -> String {
+    let single: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    single.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Format a `confirm.request` as a single-line `OVERLAY_CONFIRM` event.
+fn overlay_confirm_line(confirm_id: &str, timeout_s: u64, summary: &str) -> String {
+    let id = sanitize_overlay_token(confirm_id);
+    let clean = sanitize_overlay_summary(summary);
+    let body = if clean.is_empty() {
+        "confirm action"
+    } else {
+        &clean
+    };
+    format!("OVERLAY_CONFIRM {id} {timeout_s} {body}")
+}
+
+/// Format a resolved/expired confirmation as `OVERLAY_CONFIRM_CLEAR`.
+fn overlay_confirm_clear_line(confirm_id: &str) -> String {
+    format!("OVERLAY_CONFIRM_CLEAR {}", sanitize_overlay_token(confirm_id))
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -255,6 +290,8 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    /// Start of the last successful grab, invalidated by input or a failed capture.
+    reusable_frame: Option<Instant>,
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
@@ -264,8 +301,8 @@ pub struct Client<T: Transport> {
     last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
-    /// Successful Background actions not yet answered with a fresh frame (public #549).
-    background_actions: u8,
+    /// Successful private actions awaiting repaint scheduling (public #549).
+    repaint_actions: u8,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
@@ -309,6 +346,12 @@ pub struct Client<T: Transport> {
     /// client draws (the Windows overlay), so sessions without one behave as
     /// before and do not advertise the `draw` capability.
     draw_sink: Option<Box<dyn DrawSink>>,
+    /// Interactive confirmation mode for stdin-driven clients (off by default).
+    interactive_confirm: bool,
+    /// Confirmation waiting for `APPROVE <id>` / `DENY <id>` or expiry.
+    pending_confirm: Option<PendingConfirm>,
+    /// Queued `OVERLAY_CONFIRM` / `OVERLAY_CONFIRM_CLEAR` lines for the runner.
+    overlay_events: Vec<String>,
 }
 
 /// Format a `BrainEvent::Say` payload as a single-line `OVERLAY_SAY` entry.
@@ -321,16 +364,54 @@ fn overlay_say_line(text: &str) -> Option<String> {
 /// Format a posted pointer line as an `OVERLAY_POINTER` or `OVERLAY_CLICK`
 /// entry using the mapped desktop virtual-screen coordinates from `events`.
 fn overlay_pointer_line(line: &Line, events: &[plan::PlannedEvent]) -> Option<String> {
-    let verb = match line {
-        Line::Click { .. } | Line::Double { .. } => "OVERLAY_CLICK",
-        Line::Move { .. } | Line::Scroll { .. } | Line::Drag { .. } => "OVERLAY_POINTER",
+    // Optional trailing labels are ignored by older overlays. Only describe the
+    // operation, never include typed content or a private field's value.
+    let (verb, action) = match line {
+        Line::Click { .. } => ("OVERLAY_CLICK", "Clicking"),
+        Line::Double { .. } => ("OVERLAY_CLICK", "Double-clicking"),
+        Line::Move { .. } => ("OVERLAY_POINTER", "Moving"),
+        Line::Scroll { .. } => ("OVERLAY_POINTER", "Scrolling"),
+        Line::Drag { .. } => ("OVERLAY_POINTER", "Dragging"),
         _ => return None,
     };
     let (sx, sy) = events.iter().rev().find_map(|e| match e {
         plan::PlannedEvent::MouseMove { x, y } => Some((x.round() as i64, y.round() as i64)),
         _ => None,
     })?;
-    Some(format!("{verb} {sx} {sy}"))
+    Some(format!("{verb} {sx} {sy} {action}"))
+}
+
+/// Format the start point of a `Drag` line as `OVERLAY_POINTER` so Pip's
+/// drop flies to the drag origin before sweeping to the drag destination.
+fn overlay_drag_start_line(line: &Line, events: &[plan::PlannedEvent]) -> Option<String> {
+    if !matches!(line, Line::Drag { .. }) {
+        return None;
+    }
+    let (sx, sy) = events.iter().find_map(|e| match e {
+        plan::PlannedEvent::MouseMove { x, y } => Some((x.round() as i64, y.round() as i64)),
+        _ => None,
+    })?;
+    Some(format!("OVERLAY_POINTER {sx} {sy} Dragging"))
+}
+
+/// Format an accessibility element action (`press #N`, `type #N`, `focus #N`)
+/// as `OVERLAY_CLICK` or `OVERLAY_POINTER` at the element's mapped virtual
+/// desktop screen center so Pip's cursor visibly moves to every button/field.
+fn overlay_element_line(line: &Line, el: &AxElement, m: &Mapping) -> Option<String> {
+    let (verb, action) = match line {
+        Line::PressElement { .. } => ("OVERLAY_CLICK", "Pressing"),
+        Line::TypeElement { .. } => ("OVERLAY_POINTER", "Typing"),
+        Line::FocusElement { .. } => ("OVERLAY_POINTER", "Focusing"),
+        _ => return None,
+    };
+    let [fw, fh] = m.frame;
+    if fw == 0 || fh == 0 {
+        return None;
+    }
+    let cx = (el.x + el.w / 2).clamp(0, fw as i64 - 1);
+    let cy = (el.y + el.h / 2).clamp(0, fh as i64 - 1);
+    let (gx, gy) = m.to_global(cx, cy).ok()?;
+    Some(format!("{verb} {} {} {action}", gx.round() as i64, gy.round() as i64))
 }
 
 /// Write a live overlay protocol line directly to stdout and flush immediately
@@ -362,13 +443,14 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            reusable_frame: None,
             last_keep: None,
             guard,
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
-            background_actions: 0,
+            repaint_actions: 0,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -388,6 +470,9 @@ impl<T: Transport> Client<T> {
             unread: VecDeque::new(),
             frames_held: None,
             draw_sink: None,
+            interactive_confirm: false,
+            pending_confirm: None,
+            overlay_events: Vec::new(),
         }
     }
 
@@ -417,15 +502,21 @@ impl<T: Transport> Client<T> {
     }
 
     fn record_action(&mut self) {
-        if self.cfg.mode == Mode::Background {
-            self.background_actions = self.background_actions.saturating_add(1);
+        // A task can finish before its scheduled repaint. The next command
+        // must not reuse the frame from before that input.
+        self.reusable_frame = None;
+        if self.binding().is_some() && matches!(self.cfg.mode, Mode::Background | Mode::Drive) {
+            self.repaint_actions = self.repaint_actions.saturating_add(1);
         }
     }
 
-    /// Successful Background actions since the last call, including those
-    /// before a refusal (public #549: each gets a fresh frame).
-    pub(crate) fn take_background_actions(&mut self) -> u8 {
-        std::mem::take(&mut self.background_actions)
+    pub(crate) fn take_repaint_actions(&mut self) -> u8 {
+        std::mem::take(&mut self.repaint_actions)
+    }
+
+    pub(crate) fn has_fresh_frame(&self, now: Instant) -> bool {
+        self.reusable_frame
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(250))
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -460,8 +551,7 @@ impl<T: Transport> Client<T> {
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
-            && let CaptureScope::Private { display, .. } = self.cfg.scope
-            && let Some(index) = displays.iter().position(|d| d.id == display)
+            && let Some(index) = displays.iter().position(|d| d.id == self.cfg.scope.display())
         {
             displays[..=index].rotate_right(1);
         }
@@ -538,6 +628,7 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        self.reusable_frame = None;
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -573,7 +664,8 @@ impl<T: Transport> Client<T> {
         }
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
-        let captured = self.now();
+        let grab_started = Instant::now();
+        let captured = grab_started.duration_since(self.started).as_secs_f64();
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -622,6 +714,8 @@ impl<T: Transport> Client<T> {
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
         }
+        self.reusable_frame = Some(grab_started);
+        self.repaint_actions = 0;
         Ok(true)
     }
 
@@ -680,6 +774,7 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.expire_confirm()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let incoming = match self.unread.pop_front() {
@@ -705,6 +800,7 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
+                    self.clear_pending_confirm("task ended")?;
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
@@ -728,9 +824,36 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::ConfirmRequest(r) => {
                 let auto_approve = self.cfg.auto_approve;
-                let approved = (auto_approve || self.cfg.confirm == ConfirmPolicy::Approve) && !self.stopped;
+                let policy_approve = auto_approve || self.cfg.confirm == ConfirmPolicy::Approve;
                 // The summary is the line asked about: a typed value prints as its length.
                 let summary = without_typed_text(&r.summary);
+                if self.interactive_confirm && !policy_approve && !self.stopped {
+                    if r.countdown_s.is_finite() && r.countdown_s > 0.0 {
+                        let _ = self.clear_pending_confirm("superseded")?;
+                        let timeout_s = r.countdown_s.ceil() as u64;
+                        let deadline = deadline_after(Duration::from_secs_f64(r.countdown_s));
+                        let clean_summary = sanitize_overlay_summary(&summary);
+                        self.log.push(format!("confirm pending ({timeout_s}s): {clean_summary}"));
+                        self.overlay_events
+                            .push(overlay_confirm_line(&r.confirm_id, timeout_s, &clean_summary));
+                        self.pending_confirm = Some(PendingConfirm {
+                            confirm_id: r.confirm_id.clone(),
+                            summary: clean_summary,
+                            deadline,
+                        });
+                        return Ok(());
+                    }
+                    self.log.push(format!("confirm false: {summary}"));
+                    self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: r.confirm_id.clone(),
+                            approved: false,
+                        },
+                    )?;
+                    return Ok(());
+                }
+                let approved = policy_approve && !self.stopped;
                 if auto_approve && approved {
                     self.log.push(format!("auto-approved: {summary}"));
                 } else {
@@ -897,8 +1020,7 @@ impl<T: Transport> Client<T> {
             && self.checks_frame_layout()
             && let Some(seq) = c.frame_seq.or(c.seq)
         {
-            // Full-screen Drive: the click goes to whatever is under the
-            // point now, on a frame up to KEEP_FRAMES old.
+            // A mapped pointer command may name a frame up to KEEP_FRAMES old.
             self.b.input.check_frame(seq, &events)?;
         }
         // Fail closed: typing into a password field needs the user's yes on
@@ -932,9 +1054,19 @@ impl<T: Transport> Client<T> {
         {
             return Err(privacy::SECURE_FIELD.into());
         }
+        let emit_pointer = self.draw_sink.is_some() && matches!(self.cfg.mode, Mode::Background | Mode::Drive);
+        if emit_pointer {
+            if let Some(note) = overlay_drag_start_line(&line, &events) {
+                emit_overlay_line(&note);
+            } else if !matches!(line, Line::Drag { .. })
+                && let Some(note) = overlay_pointer_line(&line, &events)
+            {
+                emit_overlay_line(&note);
+            }
+        }
         let via = self.post(&c.cmd_id, &events, target)?;
-        if self.draw_sink.is_some()
-            && matches!(self.cfg.mode, Mode::Background | Mode::Drive)
+        if emit_pointer
+            && matches!(line, Line::Drag { .. })
             && let Some(note) = overlay_pointer_line(&line, &events)
         {
             emit_overlay_line(&note);
@@ -955,10 +1087,13 @@ impl<T: Transport> Client<T> {
         Ok(typed_observed(json!({ "via": via }), self.b.input.take_typed_check()))
     }
 
-    /// Full-screen Drive mode: pointer input lands on whatever window is
-    /// under the point, not on a bound target.
+    /// Windows also validates the bound window's geometry in private mode.
     fn checks_frame_layout(&self) -> bool {
-        self.cfg.mode == Mode::Drive && self.binding().is_none()
+        if self.binding().is_some() {
+            self.cfg.platform.as_deref() == Some("windows") && matches!(self.cfg.mode, Mode::Drive | Mode::Background)
+        } else {
+            self.cfg.mode == Mode::Drive
+        }
     }
 
     fn post(
@@ -1061,6 +1196,106 @@ impl<T: Transport> Client<T> {
     /// Whether a draw sink (overlay) is attached.
     pub fn has_draw_sink(&self) -> bool {
         self.draw_sink.is_some()
+    }
+
+    /// Enable interactive confirmation prompts for stdin-driven clients.
+    ///
+    /// Has no effect when `cfg.auto_approve` or `ConfirmPolicy::Approve` is set.
+    pub fn set_interactive_confirm(&mut self, enabled: bool) {
+        self.interactive_confirm = enabled;
+    }
+
+    /// Active confirmation waiting for a reply, if any.
+    pub fn pending_confirm(&self) -> Option<&PendingConfirm> {
+        self.pending_confirm.as_ref()
+    }
+
+    /// Drain queued `OVERLAY_CONFIRM` / `OVERLAY_CONFIRM_CLEAR` lines.
+    pub fn take_overlay_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.overlay_events)
+    }
+
+    /// Resolve a pending interactive confirmation matching `confirm_id`.
+    /// Returns `Ok(true)` if matched and sent, `Ok(false)` if stale or unknown.
+    pub fn resolve_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
+        let wanted = confirm_id.trim();
+        let matches = self
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|p| p.confirm_id == wanted);
+        if !matches {
+            return Ok(false);
+        }
+        let pending = self.pending_confirm.take().expect("checked above");
+        self.log.push(format!("confirm {approved:?}: {}", pending.summary));
+        self.overlay_events
+            .push(overlay_confirm_clear_line(&pending.confirm_id));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: pending.confirm_id,
+                approved,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Expire the pending confirmation if its deadline has passed.
+    pub fn expire_confirm(&mut self) -> Result<bool, String> {
+        self.expire_confirm_at(Instant::now())
+    }
+
+    /// Expire the pending confirmation at an explicit timestamp (for tests).
+    pub fn expire_confirm_at(&mut self, now: Instant) -> Result<bool, String> {
+        let expired = self.pending_confirm.as_ref().is_some_and(|p| now >= p.deadline);
+        if !expired {
+            return Ok(false);
+        }
+        self.clear_pending_confirm("expired")
+    }
+
+    fn clear_pending_confirm(&mut self, reason: &str) -> Result<bool, String> {
+        let Some(pending) = self.pending_confirm.take() else {
+            return Ok(false);
+        };
+        self.log.push(format!("confirm {reason}: {}", pending.summary));
+        self.overlay_events
+            .push(overlay_confirm_clear_line(&pending.confirm_id));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: pending.confirm_id,
+                approved: false,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Abort the currently running task while keeping the session warm and awake.
+    ///
+    /// Clears any pending confirmation, releases held input, NACKs queued
+    /// commands with `NackScope::UserInput`, and leaves `stopped()` as `false`.
+    pub fn cancel_task(&mut self) -> Result<(), String> {
+        self.clear_pending_confirm("cancelled")?;
+        let released = self.release_input();
+        self.wake = None;
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let at = self.now();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: cancelled by the user".into()),
+            observed: None,
+        }));
+        self.log.push("task cancelled by user (session kept warm)".into());
+        let nack = InputNack {
+            scope: NackScope::UserInput,
+            cmd_ids,
+            released,
+        };
+        self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()
     }
 
     /// Feed everything the user did since the last poll to the session.
@@ -1196,6 +1431,14 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        let emit_element_pointer = || {
+            if self.draw_sink.is_some()
+                && matches!(self.cfg.mode, Mode::Background | Mode::Drive)
+                && let Some(note) = overlay_element_line(line, &current, &m)
+            {
+                emit_overlay_line(&note);
+            }
+        };
         let secure = current.role == privacy::SECURE_ROLE;
         if secure && let AxAction::Insert(text) = &action {
             // Never typed into without the user's yes on this line. With it:
@@ -1204,6 +1447,7 @@ impl<T: Transport> Client<T> {
             if c.confirmed != Some(true) {
                 return Err(privacy::SECURE_FIELD.into());
             }
+            emit_element_pointer();
             self.b.ax.act(target, &current, &AxAction::Focus)?;
             self.clicked = None;
             self.secure_focus = true;
@@ -1212,6 +1456,7 @@ impl<T: Transport> Client<T> {
             self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
+        emit_element_pointer();
         let via = self.b.ax.act(target, &current, &action)?;
         // Only an action that actually focuses an element moves keyboard focus.
         // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)
@@ -1254,6 +1499,7 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        let _ = self.clear_pending_confirm("interrupted")?;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -1415,6 +1661,36 @@ mod tests {
     }
 
     #[test]
+    fn only_a_successful_capture_after_input_can_be_reused() {
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let target = crate::runner::FAKE_TARGET;
+        let (backends, h) = crate::fakes::backends(Some(target));
+        let mut cfg = ClientConfig::new("freefall-windows/0.2");
+        cfg.mode = Mode::Drive;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: target,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        created(&mut brain);
+        c.start(Duration::from_secs(1)).unwrap();
+        assert!(!c.has_fresh_frame(Instant::now()));
+        assert!(c.capture_once().unwrap());
+        let at = c.reusable_frame.unwrap();
+        assert!(c.has_fresh_frame(at + Duration::from_millis(249)));
+        assert!(!c.has_fresh_frame(at + Duration::from_millis(250)));
+        c.record_action();
+        assert_eq!(c.take_repaint_actions(), 1);
+        assert!(!c.has_fresh_frame(at));
+        assert!(c.capture_once().unwrap());
+        h.windows.borrow_mut().clear();
+        assert!(!c.capture_once().unwrap());
+        assert!(!c.has_fresh_frame(Instant::now()));
+        assert_eq!(*h.grabs.borrow(), 2);
+    }
+
+    #[test]
     fn start_with_the_longest_timeout_does_not_overflow() {
         let (mut c, mut brain) = client(None);
         created(&mut brain);
@@ -1572,17 +1848,52 @@ mod tests {
         };
 
         let (line, events) = planned("move 50 60");
-        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 151 261".into()));
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 151 261 Moving".into()));
         let (line, events) = planned("click 50 60");
-        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_CLICK 151 261".into()));
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_CLICK 151 261 Clicking".into()));
         let (line, events) = planned("double 50 60");
-        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_CLICK 151 261".into()));
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_CLICK 151 261 Double-clicking".into()));
         let (line, events) = planned("scroll 50 60 0 120");
-        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 151 261".into()));
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 151 261 Scrolling".into()));
         let (line, events) = planned("drag 10 20 80 90");
-        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 181 291".into()));
+        assert_eq!(
+            overlay_drag_start_line(&line, &events),
+            Some("OVERLAY_POINTER 111 221 Dragging".into())
+        );
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 181 291 Dragging".into()));
         let (line, events) = planned(r#"type "hi""#);
         assert_eq!(overlay_pointer_line(&line, &events), None);
+
+        // Element actions (`press #N`, `type #N`, `focus #N`) map element center
+        // into virtual screen coordinates (including negative X on Display 3).
+        let display3 = Mapping {
+            region: [-1920.0, 190.0, 1920.0, 1080.0],
+            frame: [1280, 720],
+        };
+        let btn = AxElement {
+            n: Some(1),
+            role: "button".into(),
+            title: Some("Rectangle".into()),
+            x: 600,
+            y: 100,
+            w: 80,
+            h: 40,
+            enabled: Some(true),
+            ..AxElement::default()
+        };
+        // Center = (640, 120) on 1280x720 -> (-1920 + 640.5 * 1.5, 190 + 120.5 * 1.5) = (-959, 371)
+        assert_eq!(
+            overlay_element_line(&parse("press #1").unwrap(), &btn, &display3),
+            Some("OVERLAY_CLICK -959 371 Pressing".into())
+        );
+        assert_eq!(
+            overlay_element_line(&parse(r#"type #1 "hello""#).unwrap(), &btn, &display3),
+            Some("OVERLAY_POINTER -959 371 Typing".into())
+        );
+        assert_eq!(
+            overlay_element_line(&parse("focus #1").unwrap(), &btn, &display3),
+            Some("OVERLAY_POINTER -959 371 Focusing".into())
+        );
 
         // BrainEvent::Say pushes self.said without polluting self.log.
         let (mut c, mut b) = client(None);
@@ -1638,5 +1949,160 @@ mod tests {
                 c.log
             );
         }
+    }
+
+    #[test]
+    fn interactive_confirm_emits_overlay_events_and_resolves_once() {
+        let (mut c, mut brain) = client(None);
+        c.set_interactive_confirm(true);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap(); // session.create
+
+        let req = json!({
+            "confirm_id": "k_42",
+            "cmd_id": "c_1",
+            "summary": "send\nemail\tnow",
+            "countdown_s": 5.0,
+        });
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &req))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+
+        assert!(c.pending_confirm().is_some());
+        assert_eq!(
+            c.take_overlay_events(),
+            vec!["OVERLAY_CONFIRM k_42 5 send email now"]
+        );
+        // No confirm.reply has been sent yet while waiting for user input.
+        assert!(brain.recv(Duration::from_millis(20)).unwrap().is_none());
+
+        // Mismatched id is ignored without clearing the active confirmation.
+        assert!(!c.resolve_confirm("k_other", true).unwrap());
+        assert!(c.pending_confirm().is_some());
+        assert!(c.take_overlay_events().is_empty());
+
+        // Matching approve sends confirm.reply and emits clear.
+        assert!(c.resolve_confirm("k_42", true).unwrap());
+        assert!(c.pending_confirm().is_none());
+        assert_eq!(c.take_overlay_events(), vec!["OVERLAY_CONFIRM_CLEAR k_42"]);
+        let Some(Incoming::Text(reply)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("no confirm.reply");
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["type"], ev::CONFIRM_REPLY);
+        assert_eq!(reply["data"]["confirm_id"], "k_42");
+        assert_eq!(reply["data"]["approved"], true);
+
+        // Duplicate reply is a no-op.
+        assert!(!c.resolve_confirm("k_42", false).unwrap());
+        assert!(c.take_overlay_events().is_empty());
+    }
+
+    #[test]
+    fn interactive_confirm_expires_with_deny_and_clear() {
+        let (mut c, mut brain) = client(None);
+        c.set_interactive_confirm(true);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        let req = json!({
+            "confirm_id": "k_exp",
+            "summary": "delete file",
+            "countdown_s": 2.0,
+        });
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &req))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            c.take_overlay_events(),
+            vec!["OVERLAY_CONFIRM k_exp 2 delete file"]
+        );
+
+        let deadline = c.pending_confirm().unwrap().deadline;
+        assert!(!c.expire_confirm_at(deadline - Duration::from_millis(1)).unwrap());
+        assert!(c.expire_confirm_at(deadline).unwrap());
+        assert!(c.pending_confirm().is_none());
+        assert_eq!(c.take_overlay_events(), vec!["OVERLAY_CONFIRM_CLEAR k_exp"]);
+
+        let Some(Incoming::Text(reply)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("no confirm.reply");
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["data"]["confirm_id"], "k_exp");
+        assert_eq!(reply["data"]["approved"], false);
+    }
+
+    #[test]
+    fn interactive_confirm_is_bypassed_by_auto_approve() {
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.auto_approve = true;
+        let mut c = Client::new(cfg, transport, backends);
+        c.set_interactive_confirm(true);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        let req = json!({
+            "confirm_id": "k_auto",
+            "summary": "press return",
+            "countdown_s": 5.0,
+        });
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &req))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+
+        assert!(c.pending_confirm().is_none());
+        assert!(c.take_overlay_events().is_empty());
+        let Some(Incoming::Text(reply)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("no confirm.reply");
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["data"]["approved"], true);
+    }
+
+    #[test]
+    fn cancel_task_clears_pending_confirm_and_keeps_session_warm() {
+        let (mut c, mut brain) = client(None);
+        c.set_interactive_confirm(true);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        let req = json!({
+            "confirm_id": "k_cancel",
+            "summary": "submit form",
+            "countdown_s": 10.0,
+        });
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &req))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        let _ = c.take_overlay_events();
+
+        c.cancel_task().unwrap();
+        assert!(!c.stopped(), "mid-task cancel must keep session warm");
+        assert!(c.pending_confirm().is_none());
+        assert_eq!(c.take_overlay_events(), vec!["OVERLAY_CONFIRM_CLEAR k_cancel"]);
+
+        let Some(Incoming::Text(confirm_reply)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("no confirm.reply");
+        };
+        let confirm_reply: Value = serde_json::from_str(&confirm_reply).unwrap();
+        assert_eq!(confirm_reply["type"], ev::CONFIRM_REPLY);
+        assert_eq!(confirm_reply["data"]["approved"], false);
+
+        let Some(Incoming::Text(nack)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("no input.nack");
+        };
+        let nack: Value = serde_json::from_str(&nack).unwrap();
+        assert_eq!(nack["type"], ev::INPUT_NACK);
+        assert_eq!(nack["data"]["scope"], "user-input");
     }
 }

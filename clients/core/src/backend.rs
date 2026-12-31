@@ -23,6 +23,12 @@ pub trait Capture {
     /// calls this at the top of every capture cycle.
     fn refresh(&mut self) {}
     fn displays(&self) -> Vec<DisplayInfo>;
+    /// Resolve a user-facing 1-based display number (such as Windows
+    /// `\\.\DISPLAY3` from `--display 3`) to the `DisplayInfo.id` used by
+    /// this backend. Default: match `DisplayInfo.id`.
+    fn display_for_number(&self, number: u32) -> Option<u32> {
+        self.displays().into_iter().find(|d| d.id == number).map(|d| d.id)
+    }
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Top-level windows with their owning process (for Private mode).
@@ -110,17 +116,15 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
-    /// Frame `seq` went out in full-screen Drive mode, where pointer input
-    /// goes to whatever window is under the point. A backend that checks
-    /// pointer lines against their frame (`check_frame`) remembers the
-    /// windows and controls on screen now; it may forget frames before
-    /// `oldest_kept`, which the session no longer maps.
+    /// Frame `seq` went out in full-screen Drive or Windows private
+    /// Drive/Background. A backend that checks pointer lines against their
+    /// frame (`check_frame`) remembers the relevant windows and controls.
+    /// It may forget frames before `oldest_kept`, which the session no longer maps.
     fn frame_sent(&mut self, _seq: u32, _oldest_kept: u32) {}
-    /// Full-screen Drive mode, before a pointer line planned on frame `seq`
-    /// is posted: `Err("stale_target")` when the window or control under one
-    /// of its points is not the one that was there when `seq` went out, or
-    /// when that is unknown. Nothing is posted then; the brain waits for a
-    /// newer frame and plans again. Default: no check.
+    /// Before posting a pointer line planned on frame `seq`, return
+    /// `Err("stale_target")` if a target under its points changed or is
+    /// unknown. The brain waits for a newer frame and plans again.
+    /// The default implementation skips the check.
     fn check_frame(&mut self, _seq: u32, _events: &[PlannedEvent]) -> Result<(), String> {
         Ok(())
     }

@@ -15,9 +15,11 @@ Each entry in `evals/pip/cases/*.json` is a JSON object with these fields:
 | `check` | `object` | Yes | Declarative check `{ "op": "<check_name>", "params": { ... } }` evaluated by `evals/pip/graders/checks.py`. |
 | `oracle` | `object` | Yes | Known-good trace/state that **must pass** the check. |
 | `wrong` | `object` | Yes | Known-bad trace/state (reproducing the historical failure) that **must fail** the check. |
-| `repeat` | `int` | No | Default `1`. When run with `--repeat k`, **all k** runs must pass (`pass^k`). |
-| `timeout_s` | `int` | No | Default `30`. |
-| `probe` | `string` | No | Optional name of a real offline Python module probe in `scripts/pip_eval.py`. |
+| `probe` | `string` | No | Registered offline production probe name. Absent cases are listed as replay only. |
+
+The enclosing JSON file is an array. IDs must be unique across all files. Both controls must be nonempty objects with the same top-level keys. Their values can differ in type, for example a handle and null. A negative control must yield `fail` or `false_done`. A crash or missing evidence does not demonstrate a working grader.
+
+Use `--repeat k` for replay or probes. The first failure is retained and all k runs must pass. For `--trace path.jsonl --id ID`, supply each observed object directly, without a case envelope. The runner checks top-level fields and types against the controls before invoking the grader. The default PIP-OBS-01 instead takes a raw log record on each line.
 
 ## Outcome Classes
 

@@ -23,14 +23,22 @@ per command.
 from __future__ import annotations
 
 import argparse
+import os
 import queue
 import re
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, TextIO
+
+import pip_confirm as pc
+import pip_report
+from pip_profile import PipProfile, load_profile
+from pip_voice import PipVoice
+from pip_win_actions import ACTIVE_WINDOW_SENTINEL, parse_switch_app, try_handle_local_command
 
 _REPO_ROOT = Path(__file__).resolve().parent
 _RELEASE_CLIENT_EXE = _REPO_ROOT / "clients" / "target-win" / "release" / "freefall-windows.exe"
@@ -39,7 +47,8 @@ DEFAULT_CLIENT_EXE = _RELEASE_CLIENT_EXE if _RELEASE_CLIENT_EXE.is_file() else _
 DEFAULT_APP = "chrome"
 DEFAULT_PORT = 8765
 DEFAULT_REPAINT_MS = 80
-DEFAULT_MAX_EDGE = 480
+DEFAULT_MAX_EDGE = 1280
+DEFAULT_MODE = "background"
 
 # Mirrors clients/windows-voice/src/lib.rs.
 _WAKE_PHRASES = ("hey pip", "hi pip", "ok pip", "okay pip")
@@ -49,6 +58,7 @@ _SLEEP_PHRASES = (
     "sleep pip",
 )
 _QUIT_COMMANDS = {"exit", "stop"}
+_HANDOFF = re.compile(r"^(?:(?:send|pass)(?:\s+this)?\s+to|ask)\s+t\s*(?:3|three)\b[\s,:;]*(.*)$", re.I)
 
 _TOKENS_RE = re.compile(r"\b(\d[\d,]*)\s*(?:tok|tokens?)\b", re.IGNORECASE)
 
@@ -118,6 +128,20 @@ def _strip_wake_prefix_normalized(normalized: str) -> str | None:
     return None
 
 
+def _addressed_text(text: str, name: str) -> str:
+    """Map just the address to the existing control vocabulary, leaving dictation intact."""
+    if name == "pip":
+        return text
+    if re.match(r"^(?:(?:hey|hi|ok|okay)\W+pip\b|pip\W+(?:report|file|log)\b)", text, re.I):
+        return ""
+    normalized = normalize_transcript(text)
+    if any(_contains_exact_phrase(normalized, phrase.replace("pip", name)) for phrase in _SLEEP_PHRASES):
+        return "sleep pip"
+    text = re.sub(rf"^((?:hey|hi|ok|okay)\W+){re.escape(name)}\b", r"\1pip", text, flags=re.I)
+    text = re.sub(rf"^{re.escape(name)}\b(?=\W+(?:go to sleep|report|file|log)\b)", "pip", text, flags=re.I)
+    return re.sub(rf"^((?:go to )?sleep|stop)\s+{re.escape(name)}\b", r"\1 pip", text, flags=re.I)
+
+
 def clean_command_text(text: str) -> str | None:
     """Return the actionable command text, or None if it should be skipped."""
     normalized = normalize_transcript(text)
@@ -136,9 +160,9 @@ def clean_command_text(text: str) -> str | None:
         if any(_contains_exact_phrase(remainder, phrase) for phrase in _SLEEP_PHRASES):
             return None
         # Preserve original casing/punctuation after the two-word wake prefix.
-        parts = text.strip().split(None, 2)
-        if len(parts) == 3:
-            return parts[2].strip()
+        prefix = re.match(r"^(?:hey|hi|ok|okay)\W+pip\b[\s,:;.!?-]*", text.strip(), re.I)
+        if prefix:
+            return text.strip()[prefix.end():].strip()
         return remainder
 
     return text.strip()
@@ -153,6 +177,10 @@ def build_client_command(
     auto_approve: bool = False,
     repaint_ms: int = DEFAULT_REPAINT_MS,
     max_edge: int | None = DEFAULT_MAX_EDGE,
+    mode: str = DEFAULT_MODE,
+    display: int | None = None,
+    window: str | None = None,
+    seconds: int = 120,
 ) -> list[str]:
     """Build the single-shot freefall-windows CLI invocation for one heard command."""
     cmd = [
@@ -160,15 +188,21 @@ def build_client_command(
         "--brain",
         f"ws://127.0.0.1:{port}/v1/session",
         "--mode",
-        "background",
+        mode,
         "--private",
         app,
         "--text",
         text,
+        "--seconds",
+        str(seconds),
         "--repaint-ms",
         str(repaint_ms),
         "--yes",
     ]
+    if display is not None:
+        cmd.extend(["--display", str(display)])
+    if window is not None:
+        cmd.extend(["--window", window])
     if max_edge is not None:
         cmd.extend(["--max-edge", str(max_edge)])
     if auto_approve:
@@ -184,6 +218,10 @@ def build_persistent_client_command(
     auto_approve: bool = False,
     repaint_ms: int = DEFAULT_REPAINT_MS,
     max_edge: int | None = DEFAULT_MAX_EDGE,
+    mode: str = DEFAULT_MODE,
+    display: int | None = None,
+    window: str | None = None,
+    seconds: int = 120,
 ) -> list[str]:
     """Build the persistent warm ``freefall-windows --stdin`` CLI invocation."""
     cmd = [
@@ -191,14 +229,20 @@ def build_persistent_client_command(
         "--brain",
         f"ws://127.0.0.1:{port}/v1/session",
         "--mode",
-        "background",
+        mode,
         "--private",
         app,
         "--stdin",
+        "--seconds",
+        str(seconds),
         "--repaint-ms",
         str(repaint_ms),
         "--yes",
     ]
+    if display is not None:
+        cmd.extend(["--display", str(display)])
+    if window is not None:
+        cmd.extend(["--window", window])
     if max_edge is not None:
         cmd.extend(["--max-edge", str(max_edge)])
     if auto_approve:
@@ -207,14 +251,18 @@ def build_persistent_client_command(
 
 
 _OVERLAY_EVENT_PREFIXES = (
+    ("OVERLAY_MONITOR ", "MONITOR "),
     ("OVERLAY_POINTER ", "POINTER "),
     ("OVERLAY_CLICK ", "CLICK "),
     ("OVERLAY_SAY ", "SAY "),
+    ("OVERLAY_DRAW ", "DRAW "),
 )
 
 
 def _translate_overlay_event(line: str) -> str | None:
     """Translate a client OVERLAY_* stdout line into a live overlay command."""
+    if line == "OVERLAY_DRAW_CLEAR":
+        return "DRAW_CLEAR"
     for src_prefix, dst_prefix in _OVERLAY_EVENT_PREFIXES:
         if line.startswith(src_prefix):
             payload = line[len(src_prefix) :].strip()
@@ -224,39 +272,72 @@ def _translate_overlay_event(line: str) -> str | None:
     return None
 
 
+def _is_local_unverified(output: str) -> bool:
+    """True when the brain completed the action but the offline 'local' decider could not verify done."""
+    low = output.lower()
+    return "unverified:" in low and "offline 'local' checker" in low
+
+
+@dataclass(frozen=True)
+class _Target:
+    generation: int
+    app: str
+    window: str | None
+    display: int | None
+
+
+@dataclass(frozen=True)
+class _Work:
+    target: _Target
+    text: str | None = None  # None prewarms the binding without sending a task.
+    announce_on_ready: str | None = None
+
+
+@dataclass(frozen=True)
+class _Control:
+    work: _Work
+    line: str
+
+
 class _PersistentClient:
     """Manages one warm ``freefall-windows.exe --stdin`` child process."""
 
-    def __init__(self, cmd: list[str], on_event: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        cmd: list[str],
+        on_output: Callable[[str], bool],
+    ) -> None:
         self.cmd = cmd
-        self._on_event = on_event
+        self._on_output = on_output
         self._proc: subprocess.Popen[str] | None = None
-        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._lines: queue.Queue[str | _Control | None] = queue.Queue()
         self._ready = threading.Event()
         self._reader_thread: threading.Thread | None = None
+        self._stdin_lock = threading.Lock()
+        self._closed = threading.Event()
+        self._eof = threading.Event()
         self._startup_lines: list[str] = []
 
     @property
     def alive(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        proc = self._proc
+        return not self._closed.is_set() and not self._eof.is_set() and proc is not None and proc.poll() is None
 
     def start(self) -> None:
-        if self.alive:
-            return
-        self.close()
-        self._lines = queue.Queue()
-        self._ready = threading.Event()
-        self._startup_lines = []
-        self._proc = subprocess.Popen(
-            self.cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        # One object owns exactly one binding. Restarting could pick a sibling HWND.
+        with self._stdin_lock:
+            if self._closed.is_set() or self._proc is not None:
+                return
+            self._proc = subprocess.Popen(
+                self.cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
         self._reader_thread = threading.Thread(
             target=self._read_stdout,
             name="freefall-client-stdout",
@@ -276,15 +357,14 @@ class _PersistentClient:
                     self._ready.set()
                     continue
                 if not self._ready.is_set():
-                    self._startup_lines.append(line)
-                else:
-                    overlay_line = _translate_overlay_event(line)
-                    if overlay_line is not None and self._on_event is not None:
-                        self._on_event(overlay_line)
+                    if not self._on_output(line):
+                        self._startup_lines.append(line)
+                elif not self._on_output(line):
                     self._lines.put(line)
         except Exception:
             pass
         finally:
+            self._eof.set()
             self._lines.put(None)
 
     def wait_ready(self, timeout_s: float = 15.0) -> tuple[bool, str]:
@@ -293,30 +373,44 @@ class _PersistentClient:
         deadline = time.monotonic() + timeout_s
         while not self._ready.is_set():
             if not self.alive:
-                return False, "; ".join(self._startup_lines[-3:]) or f"exited ({self._proc.returncode})"
+                return False, "; ".join(self._startup_lines[-3:]) or "client exited before READY"
             if time.monotonic() >= deadline:
                 return False, "timed out waiting for client READY"
             self._ready.wait(timeout=0.05)
         return True, ""
 
-    def run_command(self, text: str, timeout_s: float = 90.0) -> tuple[bool, list[str], str]:
-        """Send one command line and collect output until TASK_OK or TASK_ERR."""
-        if not self.alive:
-            self.start()
-        ok, err = self.wait_ready()
-        if not ok:
-            self.close()
-            return False, [], err
+    def send_control(self, work: _Work, line: str) -> None:
+        # Wake the task worker immediately. Never wait for a pipe on the mic thread.
+        self._lines.put(_Control(work, line))
 
-        proc = self._proc
-        assert proc is not None and proc.stdin is not None
-        single_line = " ".join(text.splitlines()).strip()
-        try:
-            proc.stdin.write(single_line + "\n")
-            proc.stdin.flush()
-        except OSError as exc:
-            self.close()
-            return False, [], f"stdin write failed: {exc}"
+    def _write(self, line: str, current: Callable[[], bool] | None = None) -> bool:
+        with self._stdin_lock:
+            proc = self._proc
+            if not self.alive or proc is None or proc.stdin is None:
+                return False
+            if current is not None and not current():
+                return False
+            try:
+                proc.stdin.write(line + "\n")
+                proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
+
+    def run_command(
+        self,
+        work: _Work,
+        current: Callable[[], bool],
+        on_output: Callable[[str], bool],
+        timeout_s: float = 135.0,
+    ) -> tuple[bool, list[str], str]:
+        """Send one command line and collect output until TASK_OK or TASK_ERR."""
+        assert work.text is not None
+        self._on_output = on_output
+        if not self._write(" ".join(work.text.splitlines()).strip(), current):
+            if current():
+                self.close()
+            return False, [], "client unavailable"
 
         output_lines: list[str] = []
         deadline = time.monotonic() + timeout_s
@@ -332,7 +426,20 @@ class _PersistentClient:
                     return False, output_lines, "client exited mid-task"
                 continue
             if line is None:
+                self.close()
                 return False, output_lines, "client closed stdout"
+            if isinstance(line, _Control):
+                # A reply or cancellation can race TASK_OK and be left in the queue.
+                if line.work is not work:
+                    continue
+                cancel = line.line == "CANCEL_TASK"
+                if self._write(line.line, None if cancel else current):
+                    if cancel:
+                        deadline = min(deadline, time.monotonic() + 1.5)
+                elif cancel or current():
+                    self.close()
+                    return False, output_lines, "client control failed"
+                continue
             if line == "TASK_OK":
                 return True, output_lines, ""
             if line.startswith("TASK_ERR"):
@@ -341,17 +448,21 @@ class _PersistentClient:
             output_lines.append(line)
 
     def close(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None and proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-        except OSError:
-            pass
+        with self._stdin_lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            self._lines.put(None)
+            proc = self._proc
+            if proc is None:
+                return
+            try:
+                if proc.stdin is not None and proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except (OSError, ValueError):
+                pass
         try:
             proc.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
@@ -369,28 +480,42 @@ class VoiceToBrain:
         self,
         *,
         client_exe: Path,
-        app: str = DEFAULT_APP,
+        app: str | None = None,
+        profile: PipProfile | None = None,
         port: int = DEFAULT_PORT,
         show_tokens: bool = False,
         auto_approve: bool = False,
         emit_overlay: bool = False,
         dry_run: bool = False,
+        report_dry_run: bool | None = None,
         persistent: bool = True,
         repaint_ms: int = DEFAULT_REPAINT_MS,
         max_edge: int | None = DEFAULT_MAX_EDGE,
+        mode: str = DEFAULT_MODE,
+        display: int | None = None,
+        window: str | None = None,
+        voice: PipVoice | None = None,
         out: TextIO | None = None,
         err: TextIO | None = None,
     ) -> None:
         self.client_exe = client_exe
-        self.app = app
+        self.profile = profile or PipProfile()
+        self.app = app or self.profile.app
         self.port = port
         self.show_tokens = show_tokens
         self.auto_approve = auto_approve
         self.emit_overlay = emit_overlay
         self.dry_run = dry_run
+        self._report_dry_run = dry_run or not self.profile.t3.send_reports or bool(report_dry_run)
+        self._handoff: tuple[str, float] | None = None
+        self._sending = False
         self.persistent = persistent
         self.repaint_ms = repaint_ms
         self.max_edge = max_edge
+        self.mode = mode
+        self.display = display
+        self.window = window
+        self.voice = voice
         self.out = sys.stdout if out is None else out
         self.err = sys.stderr if err is None else err
         self.awake = False
@@ -398,24 +523,36 @@ class VoiceToBrain:
         self.session_tokens = 0
         self.quit = False
         self._client: _PersistentClient | None = None
+        self._confirm = pc.ConfirmCoordinator()
+        self._events = pip_report.EventRingBuffer(maxlen=80)
         self._io_lock = threading.Lock()
-        self._cmd_queue: queue.Queue[str | None] = queue.Queue()
+        self._state = threading.Lock()
+        self._generation = 0
+        self._target: _Target | None = None
+        self._active: _Work | None = None
+        self._one_shot: subprocess.Popen[str] | None = None
+        self._cmd_queue: queue.Queue[_Work | None] = queue.Queue()
         self._cmd_worker: threading.Thread | None = None
+        self._cmd_spoke = False
 
-    def _emit(self, line: str) -> None:
+    def _emit(self, line: str, *, record: bool = True) -> None:
         """Write an overlay protocol line to stdout immediately when enabled."""
+        if record and not line.startswith("LEVEL "):
+            self._events.record("overlay", line)
         if self.emit_overlay:
             with self._io_lock:
                 self.out.write(line + "\n")
                 self.out.flush()
 
     def _say(self, msg: str) -> None:
+        self._events.record("say", msg)
         target = self.err if self.emit_overlay else self.out
         with self._io_lock:
             target.write(msg + "\n")
             target.flush()
 
     def _warn(self, msg: str) -> None:
+        self._events.record("warn", msg)
         with self._io_lock:
             self.err.write(msg + "\n")
             self.err.flush()
@@ -432,36 +569,148 @@ class VoiceToBrain:
 
     def _worker_loop(self) -> None:
         while True:
-            command = self._cmd_queue.get()
-            if command is None:
-                return
-            self._execute_command(command)
+            work = self._cmd_queue.get()
+            try:
+                if work is None:
+                    return
+                self._execute_command(work)
+            finally:
+                self._cmd_queue.task_done()
 
-    def _warm_client(self) -> None:
-        """Pre-start the persistent warm client as soon as Pip wakes."""
-        if self.dry_run or not self.persistent or not self.client_exe.is_file():
-            return
-        if self._client is not None and self._client.alive:
-            return
-        cmd = build_persistent_client_command(
+    def _select_target(self, announce_on_ready: str | None = None) -> None:
+        self._generation += 1
+        self._target = _Target(self._generation, self.app, self.window, self.display)
+        if self.persistent and not self.dry_run and self._client is None:
+            self._ensure_worker()
+            self._cmd_queue.put(_Work(self._target, announce_on_ready=announce_on_ready))
+
+    def _current(self, work: _Work) -> bool:
+        return self.awake and not self.quit and self._target is work.target
+
+    def _client_command(self, work: _Work) -> list[str]:
+        target = work.target
+        build = build_persistent_client_command if self.persistent else build_client_command
+        return build(
             self.client_exe,
             port=self.port,
-            app=self.app,
+            app=target.app,
             auto_approve=self.auto_approve,
             repaint_ms=self.repaint_ms,
             max_edge=self.max_edge,
+            mode=self.mode,
+            display=target.display,
+            window=target.window,
+            **({} if self.persistent else {"text": work.text}),
         )
-        self._client = _PersistentClient(cmd, on_event=self._emit)
-        try:
-            self._client.start()
-        except OSError as exc:
-            self._warn(f"[brain] failed to pre-start warm client: {exc}")
-            self._client = None
 
-    def _close_client(self) -> None:
+    def _output_handler(self, work: _Work) -> Callable[[str], bool]:
+        # A warm process spans commands and can survive cancellation. Bind
+        # each callback to one work item, including the pre-READY monitor.
+        def handle(line: str) -> bool:
+            if not line.startswith("OVERLAY_"):
+                return False
+            with self._state:
+                if self._active is not work or not self._current(work):
+                    return True
+                if work.text is None and not line.startswith("OVERLAY_MONITOR "):
+                    return True
+                if (event := _translate_overlay_event(line)) is not None:
+                    self._handle_overlay_event(event)
+                    return True
+                return self._handle_client_control(line)
+
+        return handle
+
+    def _warm_client(self, work: _Work) -> None:
+        # The worker owns process startup and READY. The input thread can
+        # revoke the binding even while Popen or wait_ready is blocked.
+        client = _PersistentClient(self._client_command(work), self._output_handler(work))
+        with self._state:
+            if not self._current(work):
+                return
+            self._client = client
+            self._active = work
+        try:
+            client.start()
+            ok, error = client.wait_ready()
+        except OSError as exc:
+            ok, error = False, str(exc)
+        with self._state:
+            if self._client is client:
+                self._active = None
+                if not ok or not client.alive:
+                    self._binding_failed(error or "client exited during startup")
+                elif work.announce_on_ready:
+                    self._handle_overlay_event(f"SAY {work.announce_on_ready}")
+                    self._emit("STATE awake done")
+
+    def _handle_overlay_event(self, overlay_line: str) -> None:
+        self._emit(overlay_line)
+        if overlay_line.startswith("SAY ") and self.voice is not None:
+            self._cmd_spoke = True
+            self.voice.speak(overlay_line[4:].strip(), interrupt=True)
+
+    def _handle_client_control(self, line: str) -> bool:
+        pending = pc.parse_overlay_confirm(line)
+        if pending is not None:
+            self._handoff = None
+            _, superseded = self._confirm.register(pending)
+            if superseded is not None:
+                self._emit(pc.format_confirm_clear_overlay(superseded.confirm_id))
+            self._emit(pc.format_confirm_overlay(pending))
+            self._say(f"[confirm] pending {pending.confirm_id} ({pending.timeout_s:.0f}s): {pending.summary}")
+            if self.voice is not None:
+                self.voice.play_earcon("confirm")
+            return True
+        cleared_id = pc.parse_overlay_confirm_clear(line)
+        if cleared_id is not None:
+            if self._confirm.clear(cleared_id) is not None:
+                self._emit(pc.format_confirm_clear_overlay(cleared_id))
+            return True
+        return False
+
+    def _emit_usage(self) -> None:
+        if not self.show_tokens:
+            return
+        if self.session_tokens > 0:
+            if self.session_tokens >= 2000:
+                label = f"{self.session_tokens / 1000.0:.1f}k tok"
+            else:
+                label = f"{self.session_tokens:,} tok"
+        elif self.session_commands > 0:
+            label = f"{self.session_commands} cmd"
+        else:
+            label = "0 tok (local)"
+        self._emit(f"USAGE {label}")
+
+    def _clear_confirmation(self) -> None:
+        if (cleared := self._confirm.clear()) is not None:
+            self._emit(pc.format_confirm_clear_overlay(cleared.confirm_id))
+
+    def _invalidate(self, *, cancel: bool = False) -> None:
+        # Exactly one worker serializes tasks. Revoke queued work by identity
+        # before any shutdown I/O, even when the next target has the same name.
+        self._target = None
+        self._handoff = None
+        self._clear_confirmation()
+        if self._one_shot is not None:
+            proc, self._one_shot = self._one_shot, None
+            if proc.poll() is None:
+                proc.terminate()
         if self._client is not None:
-            self._client.close()
-            self._client = None
+            if cancel and (self._active is None or self._active.text is not None):
+                if self._active is not None:
+                    self._client.send_control(self._active, "CANCEL_TASK")
+                # Reuse this HWND only after the worker drains its task boundary.
+                return
+            client, self._client = self._client, None
+            threading.Thread(target=client.close, name="freefall-client-close", daemon=False).start()
+        self._active = None
+
+    def _binding_failed(self, detail: str) -> None:
+        self._invalidate()
+        self._warn(f"[brain] {detail}. Select a target again or wake Pip to retry.")
+        self._emit("STATE heard failed")
 
     def _print_session_summary(self, reason: str) -> None:
         if not self.show_tokens or self.session_commands == 0:
@@ -469,8 +718,7 @@ class VoiceToBrain:
         cmd_word = "command" if self.session_commands == 1 else "commands"
         if self.session_tokens > 0:
             self._say(
-                f"[tokens] {reason}: {self.session_commands} {cmd_word}, "
-                f"{self.session_tokens:,} tok reported by client"
+                f"[tokens] {reason}: {self.session_commands} {cmd_word}, {self.session_tokens:,} tok reported by client"
             )
         else:
             self._say(
@@ -479,23 +727,37 @@ class VoiceToBrain:
             )
 
     def handle_line(self, raw: str) -> None:
+        with self._state:
+            if not self.quit:
+                self._handle_line(raw)
+
+    def _handle_line(self, raw: str) -> None:
         line = raw.strip()
         if not line:
             return
 
         if line.upper() == "QUIT":
-            self._close_client()
+            self.quit = True
+            self.awake = False
+            self._invalidate()
+            if self.voice is not None:
+                self.voice.stop()
             self._print_session_summary("quit")
             self._say("[voice] quit")
             self._emit("QUIT")
-            self.quit = True
             return
 
         if line.startswith("LEVEL "):
             self._emit(line)
             return
 
-        if line.startswith(("SHOW ", "POINTER ", "CLICK ", "SAY ", "BUBBLE ")):
+        if line.startswith(("SHOW ", "POINTER ", "CLICK ", "SAY ", "BUBBLE ", "DRAW ", "CONFIRM ", "USAGE ")):
+            self._emit(line)
+            if line.startswith("SAY ") and self.voice is not None:
+                self.voice.speak(line[4:].strip(), interrupt=True)
+            return
+
+        if line in ("DRAW_CLEAR", "CONFIRM_CLEAR", "USAGE") or line.startswith("CONFIRM_CLEAR "):
             self._emit(line)
             return
 
@@ -504,40 +766,51 @@ class VoiceToBrain:
             return
 
         if line.startswith("STATE "):
-            self._emit(line)
             rest = line[len("STATE ") :].strip()
             kind, _, text = rest.partition(" ")
             kind_l = kind.lower()
             text = text.strip()
+            # Keep transcripts in the voice bridge. Even a literal "failed" is
+            # speech here, not a result from the command worker.
+            self._emit("STATE heard" if kind_l == "heard" else line)
 
-            if kind_l == "awake":
+            if kind_l in ("awake", "listening"):
                 if not self.awake:
+                    self.awake = True
                     self._say("[voice] awake (warming persistent client...)")
-                    self._warm_client()
-                self.awake = True
-                return
-
-            if kind_l == "listening":
-                if not self.awake:
-                    self._warm_client()
-                self.awake = True
+                    if self.voice is not None:
+                        self.voice.stop()
+                        self.voice.play_earcon("wake")
+                        self.voice.warm_phrases(background=True)
+                    self._select_target()
+                    self._emit_usage()
                 return
 
             if kind_l == "asleep":
                 if self.awake:
-                    self._close_client()
+                    self._invalidate()
+                    if self.voice is not None:
+                        self.voice.stop()
+                        self.voice.play_earcon("sleep")
                     self._print_session_summary("session")
                     self._say("[voice] asleep (0 tokens while idle)")
+                    self._emit("USAGE")
                 self.awake = False
                 self.session_commands = 0
                 self.session_tokens = 0
                 return
 
             if kind_l == "heard":
-                self._handle_heard(text)
+                addressed = _addressed_text(text, self.profile.name)
+                if _HANDOFF.fullmatch(clean_command_text(addressed) or ""):
+                    self._events.record("heard", "[T3 handoff]", awake=self.awake)
+                else:
+                    self._events.record("heard", text, awake=self.awake)
+                self._handle_heard(addressed)
                 return
 
         if line.startswith("ERROR"):
+            self._events.record("error", line)
             self._warn(f"[voice] {line}")
 
     def _collect_tokens(self, text: str) -> None:
@@ -547,7 +820,121 @@ class VoiceToBrain:
             except ValueError:
                 pass
 
+    def _handle_report(self, note: str) -> None:
+        context = {
+            "app": self.app,
+            "window": self.window,
+            "display": self.display,
+            "port": self.port,
+            "mode": self.mode,
+            "persistent": self.persistent,
+            "awake": self.awake,
+            "session_commands": self.session_commands,
+            "session_tokens": self.session_tokens,
+            "dry_run": self._report_dry_run,
+        }
+        self._events.record("report_trigger", note or "(no note)")
+        md_path, jsonl_path = pip_report.write_report_bundle(
+            self._events.snapshot(),
+            note=note,
+            context=context,
+        )
+        prompt = pip_report.build_triage_prompt(
+            md_path,
+            jsonl_path,
+            note=note,
+            context=context,
+        )
+        result = pip_report.launch_t3_report_thread(
+            prompt,
+            title="Pip bug report",
+            project_dir=_REPO_ROOT,
+            dry_run=self._report_dry_run,
+            async_spawn=True,
+            **self.profile.t3.cli_options(),
+        )
+        self._events.record(
+            "report",
+            f"launched={result['launched']} reason={result['reason']} md={md_path}",
+            launched=bool(result["launched"]),
+            reason=str(result["reason"]),
+            md_path=str(md_path),
+        )
+        feedback = "Saved bug report locally."
+        if result["launched"]:
+            feedback = "T3 accepted the bug report."
+        elif result["reason"] == "queued_async":
+            feedback = "Saved bug report locally. Trying T3."
+        self._say(f"[report] {feedback} ({md_path})")
+        self._handle_overlay_event(f"SAY {feedback}")
+        if self.awake:
+            self._emit("STATE awake done")
+
+    def _send_handoff(self, payload: str, generation: int) -> None:
+        """Wait for CLI acknowledgement off the mic thread. Never send the event buffer."""
+        settings = self.profile.t3
+        try:
+            result = pip_report.launch_t3_report_thread(
+                payload, title="Pip handoff", project_dir=settings.project,
+                async_spawn=False, **settings.cli_options(),
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            result = {"reason": "submission_failed", "launched": False}
+        with self._state:
+            self._sending = False
+            self._events.record("handoff", result["reason"])
+            if self.awake and generation == self._generation and not self.quit:
+                message = "T3 accepted the handoff." if result["launched"] else "T3 handoff unconfirmed."
+                self._say(f"[handoff] {message} ({result['reason']})")
+                self._handle_overlay_event(f"SAY {message}")
+
+    def _handle_handoff(self, command: str) -> bool:
+        # Separate confirmation from desktop "allow". Any intervening command
+        # consumes the preview, and a late reply must never become a brain task.
+        pending, self._handoff = self._handoff, None
+        if normalize_transcript(command) == "confirm handoff":
+            if pending is None or time.monotonic() >= pending[1]:
+                self._handle_overlay_event("SAY No pending T3 handoff.")
+            elif self.dry_run:
+                self._say("[dry-run] T3 handoff confirmed, nothing sent.")
+            else:
+                self._sending = True
+                worker = threading.Thread(
+                    target=self._send_handoff, args=(pending[0], self._generation),
+                    name="pip-handoff", daemon=True,
+                )
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self._sending = False
+                    self._handle_overlay_event("SAY Could not start T3 handoff.")
+            return True
+        match = _HANDOFF.fullmatch(command)
+        if not match:
+            return False
+        payload = match[1].strip()
+        project = self.profile.t3.project
+        if project is None:
+            self._handle_overlay_event("SAY Configure a T3 project in your Pip profile first.")
+        elif self._sending:
+            self._handle_overlay_event("SAY Still waiting for T3.")
+        elif not normalize_transcript(payload):
+            self._handle_overlay_event("SAY Say send to T3 followed by the task.")
+        else:
+            self._handoff = (payload, time.monotonic() + 20)
+            preview = f"T3 ({project.name}): {payload} — say confirm handoff within 20 seconds or cancel"
+            if self.emit_overlay:
+                self._emit(f"BUBBLE {preview}", record=False)
+            else:
+                with self._io_lock:
+                    print(preview, file=self.out, flush=True)
+            if self.voice is not None:
+                self.voice.play_earcon("confirm")
+        return True
+
     def _handle_heard(self, text: str) -> None:
+        if not text:
+            return
         # freefall-windows-voice emits `STATE heard <text>` BEFORE `STATE awake`
         # when the user speaks an inline wake+command in one breath ("hey pip
         # click refresh"). Wake immediately instead of dropping the command!
@@ -555,129 +942,243 @@ class VoiceToBrain:
             normalized = normalize_transcript(text)
             remainder = _strip_wake_prefix_normalized(normalized)
             if remainder is None:
+                if normalized.startswith("pip "):
+                    report_note = pip_report.parse_report_command(text)
+                    if report_note is not None:
+                        self._handle_report(report_note)
                 # Asleep: 0 tokens, ignore normal speech.
                 return
+            report_note = pip_report.parse_report_command(text)
+            if report_note is not None:
+                self._handle_report(report_note)
+                return
             self.awake = True
+            self._emit("STATE awake")
             self._say("[voice] awake (warming persistent client...)")
-            self._warm_client()
+            if self.voice is not None:
+                self.voice.stop()
+                self.voice.play_earcon("wake")
+                self.voice.warm_phrases(background=True)
+            self._select_target()
+            self._emit_usage()
             if not remainder:
                 return
 
+        if pc.is_mid_task_cancel(text):
+            if self._handoff is not None:
+                self._handoff = None
+                self._handle_overlay_event("SAY Cancelled T3 handoff.")
+                return
+            had_target = self._target is not None
+            self._invalidate(cancel=True)
+            if had_target:
+                self._select_target()
+            if self.voice is not None:
+                self.voice.stop()
+                self.voice.play_earcon("error")
+            self._say("[voice] cancelled active task (staying awake)")
+            self._emit("STATE awake cancelled")
+            return
+
+        report_note = pip_report.parse_report_command(text)
+        if report_note is not None:
+            self._handoff = None
+            self._handle_report(report_note)
+            return
+
+        if (expired := self._confirm.expire()) is not None:
+            self._emit(pc.format_confirm_clear_overlay(expired.confirm_id))
+
         command = clean_command_text(text)
-        if not command:
-            return
-
-        self.session_commands += 1
-
-        if self.dry_run:
-            if self.persistent:
-                cmd = build_persistent_client_command(
-                    self.client_exe,
-                    port=self.port,
-                    app=self.app,
-                    auto_approve=self.auto_approve,
-                    repaint_ms=self.repaint_ms,
-                    max_edge=self.max_edge,
-                )
-                self._say(f"[dry-run] {subprocess.list2cmdline(cmd)}  << {command!r}")
+        switch = command is not None and parse_switch_app(command, aliases=self.profile.aliases) is not None
+        if self._confirm.has_pending and not switch:
+            resolved = self._confirm.resolve_reply(text)
+            if resolved is not None:
+                cid, decision = resolved
+                if self._client is not None and self._active is not None:
+                    self._client.send_control(self._active, pc.format_client_confirm_reply(cid, decision))
+                self._emit(pc.format_confirm_clear_overlay(cid))
+                if self.voice is not None:
+                    self.voice.stop()
+                    self.voice.play_earcon("ack" if decision == "approve" else "error")
+                self._say(f"[confirm] {decision} {cid}")
             else:
-                cmd = build_client_command(
-                    self.client_exe,
-                    port=self.port,
-                    app=self.app,
-                    text=command,
-                    auto_approve=self.auto_approve,
-                    repaint_ms=self.repaint_ms,
-                    max_edge=self.max_edge,
+                self._say(
+                    f"[confirm] ignored {text!r} while waiting for approval (say 'allow'/'yes' or 'deny'/'cancel')"
                 )
-                self._say(f"[dry-run] {subprocess.list2cmdline(cmd)}")
             return
 
-        # Dispatch off the stdin thread so LEVEL/STATE overlay lines keep
-        # flowing at full framerate while the brain executes the command.
-        self._ensure_worker()
-        self._cmd_queue.put(command)
+        if command and self._handle_handoff(command):
+            return
 
-    def _execute_command(self, command: str) -> None:
-        self._say(f"[brain] -> {command!r} (--private {self.app})")
-        self._emit(f"STATE heard running: {command}")
-        if not self.client_exe.is_file():
-            self._warn(f"[brain] missing client exe: {self.client_exe}")
+        # Never turn a late confirmation reply into a task, or let a transcript
+        # impersonate a control line on the client's shared stdin protocol.
+        if not command or pc.classify_confirm_reply(text) is not None:
+            return
+        if re.fullmatch(r"(?i)(?:quit|exit|cancel_task|(?:approve|deny)\s+.+)", command):
+            return
+
+        if switch:
+            self._invalidate()
+            if self.voice is not None:
+                self.voice.stop()
+        local = try_handle_local_command(command, dry_run=self.dry_run, aliases=self.profile.aliases)
+        if local is not None:
+            if local.kind == "switch_app":
+                # Even "follow active window" within the same app needs a new
+                # binding. A title pin belongs to the original private app.
+                app = local.switch_app
+                if app and app != ACTIVE_WINDOW_SENTINEL and local.succeeded:
+                    if self.window is not None and app.casefold() != self.app.casefold():
+                        self._binding_failed("Cannot switch apps with --window pinned")
+                        return
+                    self.app = app
+                    self._select_target(local.overlay_say)
+                    if self.persistent and not self.dry_run:
+                        self._say(f"[local:switch_app] binding {app}")
+                        return
+            self._say(f"[local:{local.kind}] {local.message}")
+            if local.overlay_say:
+                self._handle_overlay_event(f"SAY {local.overlay_say}")
+            elif self.voice is not None:
+                self.voice.play_earcon("done")
+            self._emit("STATE awake done" if local.succeeded else "STATE heard failed")
+            return
+
+        if self._target is None:
+            self._warn("[brain] No active binding. Select a target again or wake Pip to retry.")
             self._emit("STATE heard failed")
+            return
+
+        work = _Work(self._target, command)
+        self.session_commands += 1
+        self._emit_usage()
+        if self.dry_run:
+            suffix = f"  << {command!r}" if self.persistent else ""
+            self._say(f"[dry-run] {subprocess.list2cmdline(self._client_command(work))}{suffix}")
+            return
+
+        self._ensure_worker()
+        self._cmd_queue.put(work)
+
+    def _execute_command(self, work: _Work) -> None:
+        with self._state:
+            if not self._current(work):
+                return
+            if not self.client_exe.is_file():
+                self._binding_failed(f"missing client exe: {self.client_exe}")
+                return
+            if work.text is not None:
+                self._events.record("cmd_start", work.text, app=work.target.app)
+                self._say(f"[brain] -> {work.text!r} (--private {work.target.app})")
+                self._emit("STATE heard running:")
+                self._active = work
+                self._cmd_spoke = False
+                if self.voice is not None:
+                    self.voice.play_earcon("ack")
+            client = self._client
+
+        if work.text is None:
+            self._warm_client(work)
             return
 
         t0 = time.perf_counter()
         if self.persistent:
-            self._warm_client()
-            if self._client is not None:
-                ok, out_lines, err_msg = self._client.run_command(command)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                joined = "\n".join(out_lines)
-                if joined:
-                    self._collect_tokens(joined)
-                last_line = out_lines[-1].strip() if out_lines else ""
-                if ok:
-                    suffix = f" | {last_line}" if last_line else ""
-                    self._say(f"[brain] ok ({elapsed_ms:.0f} ms){suffix}")
-                    self._emit("STATE awake done")
-                else:
-                    detail = err_msg or last_line
-                    suffix = f" | {detail}" if detail else ""
-                    self._say(f"[brain] failed ({elapsed_ms:.0f} ms){suffix}")
-                    self._emit("STATE heard failed")
+            if client is None or not client.alive:
+                with self._state:
+                    if self._current(work):
+                        self._binding_failed("warm client exited")
                 return
+            ok, lines, error = client.run_command(work, lambda: self._current(work), self._output_handler(work))
+        else:
+            ok, lines, error = self._run_one_shot(work)
 
-        cmd = build_client_command(
-            self.client_exe,
-            port=self.port,
-            app=self.app,
-            text=command,
-            auto_approve=self.auto_approve,
-            repaint_ms=self.repaint_ms,
-            max_edge=self.max_edge,
-        )
+        with self._state:
+            if self._active is not work:
+                return
+            self._active = None
+            if not self._current(work):
+                if client is not None and not client.alive:
+                    self._invalidate()
+                return
+            if client is not None and not client.alive:
+                self._binding_failed(error or "warm client exited")
+                return
+            self._clear_confirmation()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            joined = "\n".join(lines)
+            if not ok and (
+                error.startswith(("capture failed", "stale_target", "target_not_shown"))
+                or (not self.persistent and "OVERLAY_MONITOR " not in joined and not _is_local_unverified(joined))
+            ):
+                self._binding_failed(error or (lines[-1] if lines else "client startup failed"))
+                return
+            if joined:
+                self._collect_tokens(joined)
+                self._emit_usage()
+                if not self.persistent:
+                    for line in lines:
+                        if (overlay_line := _translate_overlay_event(line)) is not None:
+                            self._handle_overlay_event(overlay_line)
+            detail = error or (lines[-1].strip() if lines else "")
+            if ok:
+                state = "STATE awake done"
+            elif _is_local_unverified(joined):
+                ok = True
+                detail = "unverified by local decider"
+                state = "STATE awake unverified"
+            else:
+                state = "STATE heard failed"
+            suffix = f" | {detail}" if detail else ""
+            self._events.record(
+                "cmd_done",
+                f"ok={ok} elapsed_ms={elapsed_ms:.0f}{suffix}",
+                ok=ok,
+                elapsed_ms=round(elapsed_ms, 1),
+            )
+            self._say(f"[brain] {'ok' if ok else 'failed'} ({elapsed_ms:.0f} ms){suffix}")
+            if self.voice is not None and not self._cmd_spoke:
+                self.voice.play_earcon("done" if ok else "error")
+            self._emit(state)
+
+    def _run_one_shot(self, work: _Work) -> tuple[bool, list[str], str]:
+        cmd = self._client_command(work)
+        if not self._current(work):
+            return False, [], "cancelled"
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                check=False,
             )
         except OSError as exc:
-            self._warn(f"[brain] failed to run client: {exc}")
-            self._emit("STATE heard failed")
-            return
-
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        client_out = (proc.stdout or "").strip()
-        if client_out:
-            self._collect_tokens(client_out)
-            for out_line in client_out.splitlines():
-                overlay_line = _translate_overlay_event(out_line)
-                if overlay_line is not None:
-                    self._emit(overlay_line)
-            last_line = client_out.splitlines()[-1].strip()
-        else:
-            last_line = ""
-
-        if proc.returncode == 0:
-            suffix = f" | {last_line}" if last_line else ""
-            self._say(f"[brain] ok ({elapsed_ms:.0f} ms){suffix}")
-            self._emit("STATE awake done")
-        else:
-            suffix = f" | {last_line}" if last_line else ""
-            self._say(f"[brain] failed (exit {proc.returncode}, {elapsed_ms:.0f} ms){suffix}")
-            self._emit("STATE heard failed")
+            return False, [], f"failed to run client: {exc}"
+        with self._state:
+            if self._current(work):
+                self._one_shot = proc
+            else:
+                proc.terminate()
+        output, _ = proc.communicate()
+        with self._state:
+            if self._one_shot is proc:
+                self._one_shot = None
+        return proc.returncode == 0, (output or "").splitlines(), ""
 
     def finish(self) -> None:
+        with self._state:
+            self.quit = True
+            self.awake = False
+            self._invalidate()
         if self._cmd_worker is not None:
             self._cmd_queue.put(None)
             self._cmd_worker.join(timeout=2.0)
             self._cmd_worker = None
-        self._close_client()
+        if self.voice is not None:
+            self.voice.stop()
+            self.voice.close()
 
 
 def run_stream(
@@ -706,9 +1207,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Forward awake freefall-windows-voice commands to freefall-windows.exe.",
     )
+    parser.add_argument("--profile", type=Path, help="Local TOML preferences (defaults to PIP_PROFILE)")
     parser.add_argument(
         "--app",
-        default=DEFAULT_APP,
         help=f"Target app name for --private (default: {DEFAULT_APP})",
     )
     parser.add_argument(
@@ -756,9 +1257,31 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Max encoded frame edge in px passed to freefall-windows.exe (default: {DEFAULT_MAX_EDGE})",
     )
     parser.add_argument(
+        "--mode",
+        choices=("background", "drive"),
+        default=DEFAULT_MODE,
+        help=f"Client input mode passed to freefall-windows.exe (default: {DEFAULT_MODE}; use drive for modifier shortcuts and real hover)",
+    )
+    parser.add_argument(
+        "--display",
+        type=int,
+        default=None,
+        help="Pin screen capture to Windows display number N (e.g. 3 for \\\\.\\DISPLAY3)",
+    )
+    parser.add_argument(
+        "--window",
+        default=None,
+        help="Bind only the single window of --app whose title contains this text (isolates it from other browser windows like Messages)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Feed a fake voice sequence and print exact freefall-windows commands without running them",
+    )
+    parser.add_argument(
+        "--no-voice",
+        action="store_true",
+        help="Disable Pip earcons and TTS voice output",
     )
     return parser
 
@@ -776,10 +1299,26 @@ def _configure_stdio() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        profile = load_profile(args.profile)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    args.app = args.app or profile.app
+    voice = (
+        None
+        if (args.dry_run or args.no_voice)
+        else PipVoice(
+            backend=os.environ.get("PIP_TTS_BACKEND") or profile.tts_backend,
+            voice_id=os.environ.get("FREEFALL_PIP_VOICE") or profile.tts_voice,
+            on_error=lambda msg: (sys.stderr.write(msg + "\n"), sys.stderr.flush()),
+        )
+    )
     bridge = VoiceToBrain(
         client_exe=args.client_exe,
         app=args.app,
+        profile=profile,
         port=args.port,
         show_tokens=args.show_tokens,
         auto_approve=args.auto_approve,
@@ -788,6 +1327,10 @@ def main(argv: list[str] | None = None) -> int:
         persistent=not args.one_shot,
         repaint_ms=args.repaint_ms,
         max_edge=args.max_edge,
+        mode=args.mode,
+        display=args.display,
+        window=args.window,
+        voice=voice,
     )
 
     if args.dry_run:
@@ -796,7 +1339,7 @@ def main(argv: list[str] | None = None) -> int:
             f"[dry-run] voice_to_brain: app={args.app} port={args.port} mode={mode} "
             f"lines={len(DRY_RUN_SEQUENCE)} (no mic, no brain, no GUI)"
         )
-        run_stream(DRY_RUN_SEQUENCE, bridge)
+        run_stream((line.replace("pip", profile.name) for line in DRY_RUN_SEQUENCE), bridge)
         bridge._say("[dry-run] voice_to_brain: OK")
         return 0
 

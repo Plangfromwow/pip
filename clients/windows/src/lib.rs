@@ -4,8 +4,8 @@
 //! `freefall-client-core`. This crate adds the Windows backends:
 //!
 //! - capture: Windows.Graphics.Capture. Full screen (the default): one
-//!   monitor item. Private mode (opt-in): one item per top-level window of
-//!   the bound process (pid plus creation time), composited on black; no
+//!   monitor item. Private mode (opt-in): one bound window and its owned
+//!   popups within the bound process, composited on black; no
 //!   window, no frame ([`frame`], [`winlist`], `win::capture`).
 //! - accessibility: UI Automation, one cache request on the target's own
 //!   windows; password fields are never read, only listed by role and frame
@@ -48,7 +48,7 @@ pub const CLIENT_NAME: &str = concat!(
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
-        Some(name) => format!("only the windows of {name} (Private mode)"),
+        Some(name) => format!("only the selected window of {name} and its popups (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
     format!(
@@ -138,25 +138,26 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
     // Background and Drive open the app they are asked to share when it is
     // not running yet (launch.rs); Dry run and Guide only look for it.
     let windows_dir = launch::windows_dir(std::env::var_os("SystemRoot"));
-    let target = match a.private.as_deref() {
-        Some(name) => Some(launch::find_or_open(
+    win::probe::clear_bound_window();
+    let background = a.mode == freefall_client_core::protocol::Mode::Background;
+    let (target, backends) = if let Some(name) = a.private.as_deref() {
+        // Carry the matched name too (CalculatorApp can launch win32calc).
+        let (initial, app) = launch::find_or_open(
             name,
             a.mode,
             &windows_dir,
-            &mut |n: &str| win::find_target(n),
-            &mut win::find_folder_target,
+            &mut |n: &str| win::find_target(n).map(|t| (t, n.to_owned())),
+            &mut || win::find_folder_target().map(|t| (t, name.to_owned())),
             &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
             launch::OPEN_WAIT,
             launch::OPEN_POLL,
             &mut output,
-        )?),
-        None => None,
+        )?;
+        let (target, backends) = win::private_backends(initial, &app, a, background)?;
+        (Some(target), backends)
+    } else {
+        (None, win::backends_with_max_edge(None, background, a.max_edge)?)
     };
-    let backends = win::backends_with_max_edge(
-        target,
-        a.mode == freefall_client_core::protocol::Mode::Background,
-        a.max_edge,
-    )?;
     let monitor = win::monitor::Monitor::start()?;
     // Only real Windows runs attach the overlay, and lazily: the Win32 layered
     // window + DIB is only spawned on the first actual draw command so startup
@@ -208,7 +209,7 @@ mod tests {
             "the hooks' known gap is said"
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
-        assert!(disclosure(&private).contains("only the windows of notepad"));
+        assert!(disclosure(&private).contains("only the selected window of notepad and its popups"));
     }
 
     #[test]

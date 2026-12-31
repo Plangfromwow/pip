@@ -4,9 +4,10 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
+use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
@@ -14,9 +15,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -103,13 +104,14 @@ unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Short-lived per-thread cache for `raw_windows()`: a single `capture_once`
-/// cycle queries the window list up to 5 times within a few milliseconds
-/// (capture plan, password managers before/after grab, WGC grab, UIA tree).
+/// Short-lived cache for discovery only. Privacy and input use fresh reads.
 const RAW_WINDOWS_CACHE_TTL: Duration = Duration::from_millis(30);
 
 thread_local! {
     static RAW_WINDOWS_CACHE: RefCell<Option<(Instant, Vec<RawWindow>)>> = const { RefCell::new(None) };
+    // Session planning and frame_sent run on the same thread. Preserve the
+    // exact scoped top-level geometry, in z-order, until that frame is sent.
+    static PLANNED_WINDOWS: RefCell<Vec<RawWindow>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Every top-level window, topmost first.
@@ -123,16 +125,20 @@ pub fn raw_windows() -> Vec<RawWindow> {
     }) {
         return cached;
     }
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only pushes into `hwnds`, which outlives the call.
-    if unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }.is_err() {
-        return Vec::new();
-    }
-    let list: Vec<RawWindow> = hwnds.into_iter().map(raw_window).collect();
+    let list = fresh_raw_windows().unwrap_or_default();
     RAW_WINDOWS_CACHE.with(|cell| {
         *cell.borrow_mut() = Some((now, list.clone()));
     });
     list
+}
+
+/// Privacy checks must distinguish a failed enumeration from an empty desktop.
+pub fn fresh_raw_windows() -> Result<Vec<RawWindow>, String> {
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `hwnds`, which outlives the call.
+    unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }
+        .map_err(|e| format!("EnumWindows: {e}"))?;
+    Ok(hwnds.into_iter().map(raw_window).collect())
 }
 
 pub fn class_name(h: HWND) -> String {
@@ -240,10 +246,164 @@ fn raw_window(h: HWND) -> RawWindow {
     }
 }
 
-/// Visible top-level windows with their app instance, topmost first.
-pub fn windows() -> Vec<(isize, WindowInfo)> {
+/// The session binds a single top-level HWND. Keep process identity and
+/// window together so readers never see a partially updated filter.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundWindow {
+    pub target: TargetBinding,
+    pub hwnd: isize,
+    thread: u32,
+    pub display: [f64; 4],
+}
+
+static BOUND_WINDOW: RwLock<Option<BoundWindow>> = RwLock::new(None);
+
+pub(crate) fn bound_window() -> Option<BoundWindow> {
+    *BOUND_WINDOW.read().unwrap()
+}
+
+pub fn clear_bound_window() {
+    *BOUND_WINDOW.write().unwrap() = None;
+    RAW_WINDOWS_CACHE.with(|cell| *cell.borrow_mut() = None);
+    PLANNED_WINDOWS.with(|cell| cell.borrow_mut().clear());
+}
+
+fn owner_hwnd(raw: isize) -> isize {
+    // SAFETY: read-only query on a top-level window.
+    unsafe { GetWindow(hwnd(raw), GW_OWNER) }.map_or(0, |h| h.0 as isize)
+}
+
+pub(crate) fn root_of(h: HWND) -> HWND {
+    // SAFETY: GA_ROOT walks parents only, returning null on failure.
+    unsafe { GetAncestor(h, GA_ROOT) }
+}
+
+pub(crate) fn bind_private(app: &str, needle: Option<&str>, displays: &[[f64; 4]]) -> Result<TargetBinding, String> {
+    let raws = fresh_raw_windows()?;
+    // SAFETY: read-only foreground query. Only a foreground window of the
+    // requested app can break a tie, including an owned menu or dialog.
+    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    let foreground = raws
+        .iter()
+        .find(|w| w.hwnd == front && w.on_screen())
+        .filter(|w| image_path(winlist::owner(w).0).is_some_and(|p| winlist::exe_matches(&p, app)))
+        .map_or(0, |w| w.hwnd);
+    let request = winlist::WindowRequest {
+        app,
+        title: needle,
+        displays,
+        foreground,
+    };
+    let (target, raw) = request.resolve(&raws, &memo_start_time(), &image_path, &title, &owner_hwnd)?;
+    // SAFETY: stale handles return zero.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd(raw), None) };
+    let rect = raws.iter().find(|w| w.hwnd == raw).ok_or("stale_target")?.rect();
+    let bound = BoundWindow {
+        target,
+        hwnd: raw,
+        thread,
+        display: winlist::display_for_window(rect, displays).ok_or("stale_target")?,
+    };
+    let live = bound.live().ok_or("stale_target")?;
+    if winlist::display_for_window(live.rect(), displays) != Some(bound.display)
+        || needle.is_some_and(|s| !title(raw).to_ascii_lowercase().contains(&s.trim().to_ascii_lowercase()))
+    {
+        return Err("stale_target".into());
+    }
+    *BOUND_WINDOW.write().unwrap() = Some(bound);
+    Ok(target)
+}
+
+impl BoundWindow {
+    fn live(self) -> Option<RawWindow> {
+        let h = hwnd(self.hwnd);
+        let raw = raw_window(h);
+        // SAFETY: a stale handle has thread id zero.
+        (self.thread != 0
+            && unsafe { GetWindowThreadProcessId(h, None) } == self.thread
+            && raw.on_screen()
+            && winlist::overlaps(raw.rect(), self.display)
+            && winlist::owner(&raw).0 == self.target.pid
+            && start_time(self.target.pid) == Some(self.target.start_time))
+        .then_some(raw)
+    }
+
+    fn contains(self, h: HWND) -> bool {
+        // SAFETY: GA_ROOT walks parents only; GW_OWNER then walks popups.
+        let top = root_of(h);
+        if top.0 as isize == self.hwnd {
+            return true;
+        }
+        if !winlist::belongs_to(top.0 as isize, self.hwnd, &owner_hwnd) {
+            return false;
+        }
+        let popup = raw_window(top);
+        popup.on_screen()
+            && winlist::owner(&popup).0 == self.target.pid
+            && winlist::overlaps(popup.rect(), self.display)
+    }
+}
+
+/// Children and nested owned popups must still belong to the live binding.
+/// Callers also verify the individual window's process (including Store hosts).
+pub fn matches_bound_window(h: HWND) -> bool {
+    bound_window().is_none_or(|b| b.contains(h) && b.live().is_some())
+}
+
+/// Current bounds of a visible, in-scope top-level window.
+pub(crate) fn target_rect(h: HWND, target: TargetBinding) -> Option<[i32; 4]> {
+    let raw = raw_window(h);
+    (raw.on_screen()
+        && winlist::owner(&raw).0 == target.pid
+        && start_time(target.pid) == Some(target.start_time)
+        && matches_bound_window(h))
+    .then_some(raw.bounds)
+}
+
+fn scoped_windows(raws: &[RawWindow]) -> Vec<(isize, WindowInfo)> {
     let start = memo_start_time();
-    winlist::window_infos(&raw_windows(), &start)
+    let Some(bound) = bound_window() else {
+        return winlist::window_infos(raws, &start);
+    };
+    if bound.live().is_none() {
+        return Vec::new();
+    }
+    let windows = winlist::window_infos(raws, &|pid| {
+        (pid == bound.target.pid).then_some(bound.target.start_time)
+    });
+    winlist::scoped_windows(windows, bound.target, bound.hwnd, bound.display, &owner_hwnd)
+}
+
+/// Live enumeration in z-order for private composition, UIA and input.
+pub(crate) fn fresh_windows() -> Vec<(isize, WindowInfo)> {
+    fresh_raw_windows()
+        .map(|raws| scoped_windows(&raws))
+        .unwrap_or_default()
+}
+
+pub fn windows() -> Vec<(isize, WindowInfo)> {
+    if bound_window().is_some() {
+        return fresh_windows();
+    }
+    scoped_windows(&raw_windows())
+}
+
+/// Core chooses the display of the first target window. A popup on another
+/// monitor must not pull the session away from the selected top-level HWND.
+pub(crate) fn windows_for_plan() -> Vec<WindowInfo> {
+    let Some(bound) = bound_window() else {
+        return windows().into_iter().map(|(_, w)| w).collect();
+    };
+    let mut raws = fresh_raw_windows().unwrap_or_default();
+    let mut list = scoped_windows(&raws);
+    raws.retain(|raw| list.iter().any(|(h, _)| *h == raw.hwnd));
+    PLANNED_WINDOWS.with(|cell| *cell.borrow_mut() = raws);
+    list.sort_by_key(|(h, _)| *h != bound.hwnd);
+    list.into_iter().map(|(_, w)| w).collect()
+}
+
+pub(crate) fn take_planned_windows() -> Vec<RawWindow> {
+    PLANNED_WINDOWS.with(RefCell::take)
 }
 
 /// On-screen password manager windows, `[x, y, w, h]` (winlist::password_manager_rects).
@@ -256,7 +416,8 @@ pub fn password_manager_windows() -> Vec<[f64; 4]> {
 pub fn password_manager_windows_for(target_pid: Option<u32>) -> Vec<[f64; 4]> {
     let seen = std::cell::RefCell::new(std::collections::HashMap::new());
     let exe = |pid: u32| seen.borrow_mut().entry(pid).or_insert_with(|| image_path(pid)).clone();
-    winlist::password_manager_rects_for(&raw_windows(), target_pid, &exe, &title)
+    let raws = fresh_raw_windows().unwrap_or_default();
+    winlist::password_manager_rects_for(&raws, target_pid, &exe, &title)
 }
 
 /// The real process probe for the frame guard.

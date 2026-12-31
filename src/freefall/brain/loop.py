@@ -1672,9 +1672,59 @@ MARK_ACTION = re.compile(
 )
 
 
+# Drawing/whiteboard/canvas apps where "draw a house" means mouse strokes on
+# the app's canvas, never temporary Freefall screen-overlay annotations.
+_DRAW_APP_RE = re.compile(
+    r"\b(?:excalidraw|mspaint|paint(?:\.net)?|tldraw|whiteboard|figma|miro|draw\.io|diagrams\.net|"
+    r"freeform|krita|gimp|photoshop|illustrator|canva|sketchpad|jamboard|lucidchart)\b",
+    re.IGNORECASE,
+)
+_IN_APP_DRAW_PHRASE_RE = re.compile(
+    r"\b(?:draw|sketch|paint|doodle)\b[^.?!]*\b(?:in|on|inside|onto)\s+(?:the\s+)?"
+    r"(?:canvas|whiteboard|board|excalidraw|paint|figma|miro|tldraw|freeform|draw\.io|app)\b",
+    re.IGNORECASE,
+)
+_DRAW_CREATE_VERB_RE = re.compile(r"\b(?:draw|drawing|sketch|paint|doodle)\b", re.IGNORECASE)
+_OVERLAY_SHOW_CUE_RE = re.compile(
+    r"\b(?:show\s+(?:me|us)|where|point\s+(?:out|to|at)|locate|highlight|underline|annotate|"
+    r"circle\s+(?:the|that|this|it)|box\s+(?:the|that|this|it|around)|"
+    r"arrow\s+(?:to|at|pointing)|around\s+the\s+(?:button|icon|link|field|bar|tab|menu))\b",
+    re.IGNORECASE,
+)
+
+
+def in_app_draw_task(task: str, *, app: str | None = None, rows: Iterable[dict] | None = None) -> bool:
+    """True when the task asks to draw inside a drawing/canvas app (e.g.
+    "draw a house" while Excalidraw is open, or "draw a house in Excalidraw").
+    Overlay-only drawings (box, circle, line) must not satisfy `done` for these."""
+    if not task:
+        return False
+    if _IN_APP_DRAW_PHRASE_RE.search(task):
+        return True
+    if not _DRAW_CREATE_VERB_RE.search(task) or _OVERLAY_SHOW_CUE_RE.search(task):
+        return False
+    if _DRAW_APP_RE.search(task):
+        return True
+    if isinstance(app, str) and _DRAW_APP_RE.search(app):
+        return True
+    if rows is not None:
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in ("title", "label", "value", "id", "help"):
+                val = row.get(key)
+                if isinstance(val, str) and _DRAW_APP_RE.search(val):
+                    return True
+    return False
+
+
 def show_task(task: str) -> bool:
     """The task asks to be shown, found or pointed at something: a drawing
     alone can do it (public #95)."""
+    if _IN_APP_DRAW_PHRASE_RE.search(task) or (
+        _DRAW_CREATE_VERB_RE.search(task) and _DRAW_APP_RE.search(task) and not _OVERLAY_SHOW_CUE_RE.search(task)
+    ):
+        return False
     if SHOW_TASK.search(task) or (MARK_TASK.search(task) and not MARK_ACTION.search(task)):
         return True
     m = FIND_TASK.search(task)
@@ -11339,6 +11389,12 @@ class Brain:
         """The verdict asked because the line would send again."""
         return "sends again: " in verdict.reason
 
+    def _is_in_app_draw(self) -> bool:
+        task = getattr(self, "task", "") or ""
+        rows = self.table.elements.values() if self.table is not None else None
+        app = (self.table.app if self.table is not None else None) or self.fresh_front() or self._plan_app
+        return in_app_draw_task(task, app=app, rows=rows)
+
     def _draw_only_done(self) -> bool:
         """Done after a run that only drew (box, circle, ...): a drawing
         changes nothing in the app, so it does not do a task that asks for an
@@ -11349,6 +11405,8 @@ class Brain:
         ad." does not skip it."""
         if self.cfg.guide or self.cfg.dry_run or not self._drew or self._ran_action:
             return False
+        if self._is_in_app_draw():
+            return True
         task = getattr(self, "task", "") or ""
         if show_task(task):
             return False
@@ -11365,7 +11423,7 @@ class Brain:
         earlier in the run that changed nothing (public #1297) does not make
         it not done: a drawing changes nothing in the app by design."""
         acts = self._turn_actions
-        if self.cfg.guide or not acts:
+        if self.cfg.guide or not acts or self._is_in_app_draw():
             return False
         if not all(a.split(" ", 1)[0] in draw.DRAW_VERBS | set(draw.DRAW_ALIASES) for a in acts):
             return False
@@ -13543,12 +13601,20 @@ class Brain:
                 self.print("done refused: only drawings ran, the task asks for an action")
                 self._log("done_check", ok=False, reason="only drawings ran")
                 self._draw_refused, self._answered = True, False
-                self.feedback.append(
-                    "You wrote done, but you only drew on the screen (box, circle, ...), and a drawing changes "
-                    "nothing in the app. If the task only asked to show it, say so with answer and done: "
-                    'answer "<what you showed>" then done. If it asks for an action, do it with click, type or '
-                    "press, or say what is blocking you."
-                )
+                if self._is_in_app_draw():
+                    self.feedback.append(
+                        "You wrote done after only drawing on Freefall's temporary screen overlay (box, circle, "
+                        "line, ...), which does NOT draw inside the app's canvas. Pick a drawing or shape tool in "
+                        "the app's toolbar (click or press #N on Rectangle, Line, or Draw/Pencil) and draw directly "
+                        "on the canvas with drag X1 Y1 X2 Y2 or hold mouse left / move X Y / release mouse."
+                    )
+                else:
+                    self.feedback.append(
+                        "You wrote done, but you only drew on the screen (box, circle, ...), and a drawing changes "
+                        "nothing in the app. If the task only asked to show it, say so with answer and done: "
+                        'answer "<what you showed>" then done. If it asks for an action, do it with click, type or '
+                        "press, or say what is blocking you."
+                    )
                 if self._after_repeat(changes0, result):
                     break
                 if turn < self.cfg.max_turns:

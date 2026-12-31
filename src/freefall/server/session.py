@@ -1765,6 +1765,7 @@ class Session:
                 now=self.clock.now(),
                 platform=self.platform,
                 app=app,
+                mode=mode or self.mode,
                 # Only the Mac client opens a "~/" path.
                 home=Path.home() if resolve_platform(self.platform) == "macos" else None,
             )

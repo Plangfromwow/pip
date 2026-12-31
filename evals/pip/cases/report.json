@@ -1,0 +1,54 @@
+[
+  {
+    "id": "PIP-RPT-01",
+    "name": "Exclude sleeping speech and credentials from bug reports",
+    "category": "privacy",
+    "channel": "voice",
+    "severity": "P0",
+    "source": "pip_report.py@0a1c872d write_report_bundle and build_triage_prompt, reproduced with an asleep heard event, bearer header, API key note and token context",
+    "failure_mode": "An unrelated asleep transcript reached both files. Credentials survived in the files and the CLI prompt.",
+    "anti_pattern": "Treating whitespace cleanup as redaction or checking only the Markdown summary.",
+    "probe": "report_privacy",
+    "check": {"op": "report_privacy", "params": {"forbidden": ["private-canary"], "detail": "missed click", "note": "hover failed"}},
+    "oracle": {
+      "markdown": "hover failed [redacted] / missed click",
+      "events": [{"kind": "error", "detail": "missed click", "token": "[redacted]"}],
+      "stdin": "User note: hover failed [redacted]",
+      "argv": ["t3", "thread", "start", "--title", "Pip bug report", "-"]
+    },
+    "wrong": {
+      "markdown": "hover failed / missed click / private-canary-speech",
+      "events": [{"kind": "error", "detail": "missed click", "token": "private-canary-token"}, {"kind": "heard", "awake": false, "detail": "private-canary-speech"}],
+      "stdin": "User note: hover failed api_key=private-canary-key",
+      "argv": ["t3", "thread", "start", "--title", "Pip bug report", "-"]
+    }
+  },
+  {
+    "id": "PIP-RPT-02",
+    "name": "Queueing the report worker cannot confirm delivery",
+    "category": "provider",
+    "channel": "voice",
+    "severity": "P0",
+    "source": "pip_report.py@0a1c872d launch_t3_report_thread with inline worker and Popen raising FileNotFoundError",
+    "failure_mode": "The worker swallowed the spawn failure and returned launched=true to the voice bridge.",
+    "anti_pattern": "Treating Thread.start as T3 acceptance.",
+    "probe": "report_async",
+    "check": {"op": "report_delivery", "params": {"async": true}},
+    "oracle": {"attempts": 1, "stdin_matched": false, "exit_code": null, "launched": false},
+    "wrong": {"attempts": 1, "stdin_matched": false, "exit_code": null, "launched": true}
+  },
+  {
+    "id": "PIP-RPT-03",
+    "name": "A failed T3 CLI exit cannot confirm delivery",
+    "category": "provider",
+    "channel": "voice",
+    "severity": "P0",
+    "source": "pip_report.py@0a1c872d launch_t3_report_thread with async_spawn=False and fake process exiting 1",
+    "failure_mode": "Writing the prompt to the pipe returned launched=true even when the CLI rejected the report.",
+    "anti_pattern": "Checking a PID or a successful write without waiting for the process exit status.",
+    "probe": "report_sync",
+    "check": {"op": "report_delivery", "params": {"async": false}},
+    "oracle": {"attempts": 1, "stdin_matched": true, "exit_code": 1, "launched": false},
+    "wrong": {"attempts": 1, "stdin_matched": true, "exit_code": 1, "launched": true}
+  }
+]

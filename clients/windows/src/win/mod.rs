@@ -10,7 +10,7 @@ pub mod monitor;
 pub mod overlay;
 pub mod probe;
 
-use freefall_client_core::backend::Backends;
+use freefall_client_core::backend::{Backends, Capture};
 use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::System::Registry::{
@@ -181,8 +181,39 @@ pub fn backends_with_max_edge(
     background: bool,
     max_edge: Option<u32>,
 ) -> Result<Backends, String> {
+    with_capture(capture::WinCapture::with_max_edge(target, max_edge)?, background)
+}
+
+/// Use the same monitor enumeration for resolving --display and capturing.
+/// The launch probe merely established that the app was running.
+pub(crate) fn private_backends(
+    initial: TargetBinding,
+    app: &str,
+    args: &freefall_client_core::runner::Args,
+    background: bool,
+) -> Result<(TargetBinding, Backends), String> {
+    let mut capture = capture::WinCapture::with_max_edge(Some(initial), args.max_edge)?;
+    let displays = match args.display {
+        Some(number) => vec![
+            capture
+                .display_for_number(number)
+                .and_then(|id| capture.display_bounds(id))
+                .ok_or_else(|| format!("display {number} not found"))?,
+        ],
+        None => capture
+            .displays()
+            .iter()
+            .filter_map(|d| capture.display_bounds(d.id))
+            .collect(),
+    };
+    let target = probe::bind_private(app, args.window.as_deref(), &displays)?;
+    capture.set_target(target);
+    Ok((target, with_capture(capture, background)?))
+}
+
+fn with_capture(capture: capture::WinCapture, background: bool) -> Result<Backends, String> {
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::with_max_edge(target, max_edge)?),
+        capture: Box::new(capture),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),

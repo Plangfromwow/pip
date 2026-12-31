@@ -148,6 +148,8 @@ The Demo model never acts: it runs in Dry run and Guide only, and is refused in 
 
 On Windows, the brain's config file (`~/.config/freefall/config.toml` elsewhere in this README) is `%USERPROFILE%\.config\freefall\config.toml` (the `.config` folder in your user folder). If the `.config\freefall` folder is missing, create it. API keys do not go in this file: set them in your user environment variables. The brain reads the file only when it starts, so after you change it, close the "Freefall brain" window and start Freefall again.
 
+**Pip voice assistant from source.** Set a wake name, voice, app aliases and optional T3 handoffs in a [local Pip profile](docs/pip-profiles.md). See the [offline regression suite](evals/pip/README.md) for testing without controlling your desktop.
+
 **Python CLI.** With the Python CLI installed, run `freefall run --provider fake:demo --decider local --text hi`. If the demo's usual click falls outside the screenshot, it uses the center instead.
 
 Terminal only, no app:

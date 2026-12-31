@@ -74,9 +74,102 @@ pub fn virtual_to_canvas(x: f32, y: f32, bounds: VirtualBounds) -> (f32, f32) {
     (x - bounds.x as f32, y - bounds.y as f32)
 }
 
+/// Vector glyphs so the tag doesn't depend on an emoji or symbol font.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagIcon {
+    Ready,
+    Mic,
+    Thinking,
+    Action,
+    Speech,
+    Done,
+    Error,
+    Shield,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetTag {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub tail_left: bool,
+    pub tail_y: f32,
+    pub icon: TagIcon,
+    pub lines: Vec<String>,
+    pub detail: Vec<String>,
+}
+
+const TAG_LINE: f32 = 18.0;
+const TAG_INSET: f32 = 35.0;
+const TAG_PADDING: f32 = TAG_INSET + 13.0;
+const TAG_LAVENDER: OverlayColor = OverlayColor::rgb(0xC4, 0xB5, 0xFD);
+
+/// Wrap by measured width, including long paths or scripts without spaces.
+/// Reserve footer rows first so a long summary can't hide the voice controls.
+fn wrap_tag(text: &str, width: f32, rows: usize, measure: &impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() && lines.len() < rows {
+        let mut end = 0;
+        let mut space = None;
+        for (i, ch) in rest.char_indices() {
+            let next = i + ch.len_utf8();
+            if ch.is_whitespace() {
+                space = Some(i);
+            }
+            if measure(&rest[..next]) > width {
+                end = if i == 0 { next } else { space.unwrap_or(i) };
+                break;
+            }
+            end = next;
+        }
+        let mut line = rest[..end].trim_end().to_owned();
+        rest = rest[end..].trim_start();
+        if lines.len() + 1 == rows && !rest.is_empty() {
+            while !line.is_empty() && measure(&format!("{line}…")) > width {
+                line.pop();
+            }
+            line.push('…');
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+impl TargetTag {
+    pub fn new(icon: TagIcon, label: &str, detail: &str, max_w: f32, max_h: f32) -> Self {
+        let layout = |measure: &dyn Fn(&str) -> f32| {
+            let width = (max_w - TAG_PADDING).max(1.0);
+            let rows = ((max_h - 16.0) / TAG_LINE).floor().clamp(1.0, 28.0) as usize;
+            let detail = wrap_tag(detail, width, rows.saturating_sub(1), &measure);
+            let lines = wrap_tag(label, width, rows - detail.len(), &measure);
+            let text_w = lines.iter().chain(&detail).map(|s| measure(s)).fold(0.0, f32::max);
+            Self {
+                x: 0.0,
+                y: 0.0,
+                w: (text_w + TAG_PADDING).min(max_w),
+                h: (16.0 + TAG_LINE * (lines.len() + detail.len()) as f32).min(max_h),
+                tail_left: true,
+                tail_y: 0.0,
+                icon,
+                lines,
+                detail,
+            }
+        };
+        #[cfg(windows)]
+        if let Some(tag) = platform::measure_tag(layout) {
+            return tag;
+        }
+        layout(&|s| s.chars().map(|c| if c.is_ascii() { 8.0 } else { 14.0 }).sum())
+    }
+}
+
 /// A single drawable annotation in overlay-local pixel coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayItem {
+    TargetTag(TargetTag),
     Box {
         x: f32,
         y: f32,
@@ -916,7 +1009,7 @@ fn draw_drop_pointer(
         return;
     }
 
-    let rad = angle_deg.clamp(-60.0, 60.0).to_radians();
+    let rad = angle_deg.to_radians();
     let (sin_a, cos_a) = rad.sin_cos();
 
     // Local coordinates match BuddyViews.swift (28x28 box shifted so tip (3,3) is origin).
@@ -1287,6 +1380,86 @@ fn draw_corner_brackets(
     draw_segment(buf, bw, bh, x2, y2 - arm, x2, y2, stroke_w, color);
 }
 
+fn draw_target_tag(buf: &mut [u8], bw: usize, bh: usize, tag: &TargetTag) {
+    let (x, y, w, h) = (tag.x, tag.y, tag.w, tag.h);
+    let plum = OverlayColor::rgb(0x21, 0x1E, 0x30);
+    draw_soft_shadow(buf, bw, bh, x, y, w, h, 10.0, 7.0, 2.0, 0.22);
+    draw_rounded_rect_fill(buf, bw, bh, x, y, w, h, 10.0, plum);
+    let (base, tip) = if tag.tail_left {
+        (x + 1.0, x - 6.0)
+    } else {
+        (x + w - 1.0, x + w + 6.0)
+    };
+    let ty = tag.tail_y;
+    draw_filled_triangle(buf, bw, bh, [(base, ty - 5.0), (tip, ty), (base, ty + 5.0)], plum);
+
+    let (cx, cy) = (x + 18.0, y + 17.0);
+    let c = TAG_LAVENDER;
+    let mut path = |points: &[(f32, f32)]| {
+        for pair in points.windows(2) {
+            let [(a, b), (u, v)] = [pair[0], pair[1]];
+            draw_segment(buf, bw, bh, cx + a, cy + b, cx + u, cy + v, 1.7, c);
+        }
+    };
+    match tag.icon {
+        TagIcon::Ready => {
+            draw_circle_stroke(buf, bw, bh, cx, cy, 6.0, 1.6, c);
+            draw_circle_fill(buf, bw, bh, cx, cy, 2.0, c);
+        }
+        TagIcon::Mic => {
+            path(&[
+                (-5.5, -1.0),
+                (-5.0, 1.5),
+                (-3.0, 3.5),
+                (0.0, 4.3),
+                (3.0, 3.5),
+                (5.0, 1.5),
+                (5.5, -1.0),
+            ]);
+            path(&[(0.0, 4.3), (0.0, 7.0)]);
+            path(&[(-2.5, 7.0), (2.5, 7.0)]);
+            draw_rounded_rect_stroke(buf, bw, bh, cx - 2.5, cy - 7.0, 5.0, 8.4, 2.5, 1.6, c);
+        }
+        TagIcon::Thinking => {
+            for dx in [-5.0, 0.0, 5.0] {
+                draw_circle_fill(buf, bw, bh, cx + dx, cy, 1.55, c);
+            }
+        }
+        TagIcon::Action => {
+            path(&[(-6.0, -6.0), (6.0, -1.5), (1.0, 0.5), (-1.5, 6.0), (-6.0, -6.0)]);
+            path(&[(1.0, 0.5), (6.0, 6.0)]);
+        }
+        TagIcon::Speech => {
+            path(&[(-5.0, 3.5), (-5.5, 6.5), (-1.0, 3.5)]);
+            draw_rounded_rect_stroke(buf, bw, bh, cx - 6.5, cy - 5.5, 13.0, 9.0, 3.0, 1.6, c);
+        }
+        TagIcon::Done => path(&[(-6.0, 0.0), (-2.0, 4.0), (6.0, -4.0)]),
+        TagIcon::Error => {
+            path(&[(0.0, -3.0), (0.0, 0.5)]);
+            draw_circle_fill(buf, bw, bh, cx, cy + 3.0, 1.0, c);
+            draw_circle_stroke(buf, bw, bh, cx, cy, 6.6, 1.6, c);
+        }
+        TagIcon::Shield => {
+            path(&[
+                (0.0, -7.0),
+                (6.0, -4.5),
+                (5.0, 2.0),
+                (3.5, 4.5),
+                (0.0, 7.0),
+                (-3.5, 4.5),
+                (-5.0, 2.0),
+                (-6.0, -4.5),
+                (0.0, -7.0),
+            ]);
+            path(&[(-2.5, -0.5), (-0.5, 1.5), (2.5, -2.0)]);
+        }
+        TagIcon::Cancelled => {
+            path(&[(-4.5, -4.5), (4.5, 4.5)]);
+            path(&[(-4.5, 4.5), (4.5, -4.5)]);
+        }
+    }
+}
+
 /// Renders all geometric items in `snapshot` into a premultiplied BGRA buffer
 /// of dimensions `width x height`. Text overlays are composited separately on
 /// Windows using GDI so this core rasterizer remains OS-neutral and testable.
@@ -1294,6 +1467,7 @@ pub fn render_snapshot_to_buffer(buf: &mut [u8], width: usize, height: usize, sn
     buf.fill(0);
     for item in &snapshot.items {
         match item {
+            OverlayItem::TargetTag(tag) => draw_target_tag(buf, width, height, tag),
             OverlayItem::Box {
                 x,
                 y,
@@ -1515,12 +1689,12 @@ pub fn render_snapshot_to_buffer(buf: &mut [u8], width: usize, height: usize, sn
                 // Dual soft shadow.
                 draw_soft_shadow(buf, width, height, *x, *y, *w, *h, r, 16.0, 8.0, 0.34);
                 draw_soft_shadow(buf, width, height, *x, *y, *w, *h, r, 4.0, 2.0, 0.28);
-                // Obsidian glass body with top specular highlight sheen + subtle state wash.
-                let top_col = OverlayColor::rgba(0x1C, 0x1F, 0x29, 232);
-                let bot_col = OverlayColor::rgba(0x0E, 0x10, 0x17, 240);
-                let border_top = OverlayColor::rgba(255, 255, 255, 44);
-                let border_bot = OverlayColor::rgba(255, 255, 255, 14);
-                let inner_tint = OverlayColor::rgba(dot_color.r, dot_color.g, dot_color.b, 16);
+                // Midnight-plum obsidian glass body with top specular highlight sheen + subtle state wash.
+                let top_col = OverlayColor::rgba(0x1B, 0x16, 0x29, 234);
+                let bot_col = OverlayColor::rgba(0x0D, 0x0B, 0x14, 242);
+                let border_top = OverlayColor::rgba(0xC4, 0xB5, 0xFD, 56);
+                let border_bot = OverlayColor::rgba(0x7C, 0x3A, 0xED, 28);
+                let inner_tint = OverlayColor::rgba(dot_color.r, dot_color.g, dot_color.b, 18);
                 draw_rounded_rect_glass(
                     buf,
                     width,
@@ -1671,7 +1845,7 @@ mod platform {
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
         CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
         DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-        DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_BOLD, FW_NORMAL, GetDC, HBITMAP, HDC, HFONT, HGDIOBJ,
+        DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, GetDC, HBITMAP, HDC, HFONT, HGDIOBJ,
         OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1725,6 +1899,31 @@ mod platform {
                 GetSystemMetrics(SM_CXSCREEN),
                 GetSystemMetrics(SM_CYSCREEN),
             )
+        }
+    }
+
+    /// Measure on a memory DC with the exact same typeface and weight used for drawing.
+    pub(super) fn measure_tag(
+        layout: impl FnOnce(&dyn Fn(&str) -> f32) -> super::TargetTag,
+    ) -> Option<super::TargetTag> {
+        // SAFETY: the DC and selected font are local and released after layout.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let font = DibSurface::make_font(14, FW_SEMIBOLD.0 as i32);
+            let old = SelectObject(dc, font.into());
+            let tag = layout(&|text| {
+                let mut wide: Vec<_> = text.encode_utf16().collect();
+                let mut rc = RECT::default();
+                let _ = DrawTextW(dc, &mut wide, &mut rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                rc.right as f32
+            });
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteDC(dc);
+            Some(tag)
         }
     }
 
@@ -1787,8 +1986,7 @@ mod platform {
             unsafe { std::slice::from_raw_parts_mut(self.bits, self.width * self.height * 4) }
         }
 
-        fn make_font(px_height: i32, bold: bool) -> HFONT {
-            let weight = if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 };
+        fn make_font(px_height: i32, weight: i32) -> HFONT {
             // SAFETY: standard Win32 font creation.
             unsafe {
                 CreateFontW(
@@ -1825,6 +2023,23 @@ mod platform {
             center: bool,
             fg: OverlayColor,
         ) {
+            let weight = if bold { FW_BOLD } else { FW_NORMAL };
+            self.draw_weighted_text(text, x, y, w, h, font_px, weight.0 as i32, center, fg);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_weighted_text(
+            &mut self,
+            text: &str,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            font_px: i32,
+            weight: i32,
+            center: bool,
+            fg: OverlayColor,
+        ) {
             if text.is_empty() || w <= 0 || h <= 0 || fg.a == 0 {
                 return;
             }
@@ -1834,7 +2049,7 @@ mod platform {
                 return;
             };
             scratch.pixels_mut().fill(0);
-            let font = Self::make_font(font_px, bold);
+            let font = Self::make_font(font_px, weight);
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let mut rc = RECT {
                 left: 0,
@@ -1891,7 +2106,7 @@ mod platform {
             if text.is_empty() {
                 return (0, font_px);
             }
-            let font = Self::make_font(font_px, bold);
+            let font = Self::make_font(font_px, if bold { FW_BOLD } else { FW_NORMAL }.0 as i32);
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let mut rc = RECT::default();
             // SAFETY: measuring text into local RECT.
@@ -1916,6 +2131,29 @@ mod platform {
 
             for item in &snapshot.items {
                 match item {
+                    OverlayItem::TargetTag(tag) => {
+                        let left = (tag.x + super::TAG_INSET).round() as i32;
+                        let width = (tag.w - super::TAG_PADDING + 3.0) as i32;
+                        for (row, line) in tag.lines.iter().chain(&tag.detail).enumerate() {
+                            let top = tag.y + 8.0 + row as f32 * super::TAG_LINE;
+                            let color = if row < tag.lines.len() {
+                                OverlayColor::rgb(255, 255, 255)
+                            } else {
+                                super::TAG_LAVENDER
+                            };
+                            self.draw_weighted_text(
+                                line,
+                                left,
+                                top.round() as i32,
+                                width,
+                                super::TAG_LINE as i32,
+                                14,
+                                FW_SEMIBOLD.0 as i32,
+                                false,
+                                color,
+                            );
+                        }
+                    }
                     OverlayItem::StepBadge {
                         cx,
                         cy,
@@ -2139,6 +2377,25 @@ mod platform {
         }
     }
 
+    #[test]
+    fn target_tag_renders_text_and_icon_into_memory_without_a_window() {
+        use super::{TagIcon, TargetTag};
+        let mut tag = TargetTag::new(TagIcon::Mic, "Listening", "", 240.0, 120.0);
+        tag.x = 12.0;
+        tag.y = 8.0;
+        tag.tail_y = 25.0;
+        let mut surface = DibSurface::new(280, 60).unwrap();
+        surface.render_snapshot(&OverlaySnapshot {
+            items: vec![OverlayItem::TargetTag(tag)],
+        });
+        let pixels = surface.pixels_mut();
+        let pixel = |x: usize, y: usize| &pixels[(280 * y + x) * 4..(280 * y + x + 1) * 4];
+        assert_eq!(pixel(44, 25), [0x30, 0x1E, 0x21, 255]);
+        assert!(pixel(9, 25)[3] > 200);
+        assert!((22..38).any(|x| (17..34).any(|y| pixel(x, y)[0] > 180)));
+        assert!((47..150).any(|x| (16..34).any(|y| pixel(x, y)[2] > 200)));
+    }
+
     impl Drop for DibSurface {
         fn drop(&mut self) {
             // SAFETY: restoring previous object before deleting owned GDI handles.
@@ -2224,7 +2481,7 @@ mod platform {
                         let hwnd = CreateWindowExW(
                             ex_style,
                             class_name,
-                            w!("Freefall Overlay"),
+                            w!("Pip Overlay"),
                             WS_POPUP,
                             bounds.x,
                             bounds.y,
@@ -2543,6 +2800,15 @@ mod tests {
         assert_eq!(virtual_to_canvas(0.0, 0.0, virtual_bounds), (1920.0, 120.0));
         assert_eq!(virtual_to_canvas(-1920.0, -120.0, virtual_bounds), (0.0, 0.0));
         assert_eq!(virtual_to_canvas(960.0, 540.0, virtual_bounds), (2880.0, 660.0));
+    }
+
+    #[test]
+    fn tag_wraps_long_unicode_and_preserves_the_approval_prompt() {
+        let prompt = "Say “allow” or “cancel” · Cancels in 12s";
+        let tag = TargetTag::new(TagIcon::Shield, &"界".repeat(500), prompt, 220.0, 160.0);
+        assert!(tag.w <= 220.0 && tag.h <= 160.0);
+        assert!(tag.lines.last().unwrap().ends_with('…'));
+        assert_eq!(tag.detail.join(" "), prompt);
     }
 
     #[test]

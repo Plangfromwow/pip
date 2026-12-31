@@ -15,9 +15,9 @@
 //! exist. A headless client denies every confirmation unless `--auto-approve`
 //! is given, which answers each `confirm.request` with `approved: true`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
@@ -56,6 +56,10 @@ pub struct Args {
     pub repaint_ms: Option<u64>,
     /// Optional encoded frame max edge in pixels (`--max-edge`, e.g. 480 for text-only providers).
     pub max_edge: Option<u32>,
+    /// Optional 1-based display number to capture (`--display N`, e.g. Windows `\\.\DISPLAY3`).
+    pub display: Option<u32>,
+    /// Optional window title substring to isolate a single window of `--private APP` (`--window TITLE`).
+    pub window: Option<String>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -72,6 +76,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         stdin: false,
         repaint_ms: None,
         max_edge: None,
+        display: None,
+        window: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -100,6 +106,22 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
                     .map_err(|_| "--max-edge must be a positive integer")?;
                 a.max_edge = Some(px.clamp(160, 4096));
             }
+            "--display" => {
+                let n: u32 = value()?
+                    .parse()
+                    .map_err(|_| "--display must be a positive integer")?;
+                if n == 0 {
+                    return Err("--display must be 1 or greater".into());
+                }
+                a.display = Some(n);
+            }
+            "--window" => {
+                let w = value()?;
+                if w.trim().is_empty() {
+                    return Err("--window needs a non-empty title substring".into());
+                }
+                a.window = Some(w);
+            }
             "--stdin" => a.stdin = true,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
@@ -117,8 +139,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.mode == Mode::Drive && !drive_allowed_from_env() {
+        return Err("drive mode needs the app's consent flow, which this headless client does not have (set FREEFALL_ALLOW_DRIVE=1 to opt in locally)".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -132,6 +154,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err("--stdin cannot be combined with --text".into());
     }
     Ok(a)
+}
+
+fn drive_allowed_value(val: Option<&str>) -> bool {
+    val.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn drive_allowed_from_env() -> bool {
+    drive_allowed_value(std::env::var("FREEFALL_ALLOW_DRIVE").ok().as_deref())
+}
+
+fn drive_consent_for(mode: Mode, allow_drive: bool) -> bool {
+    mode == Mode::Drive && allow_drive
 }
 
 /// Platforms whose `--private` session starts on the display showing the
@@ -160,7 +194,7 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stdin] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--repaint-ms MS] [--max-edge PX] [--yes] [--auto-approve] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stdin] [--mode dry-run|background|guide] [--private NAME] [--display N] [--window TITLE] [--seconds N] [--repaint-ms MS] [--max-edge PX] [--yes] [--auto-approve] [--show-password-managers]
 Without --text or --stdin, check the brain connection and exit. The default mode is dry-run.
 --stdin keeps one warm session alive and runs one command per line from stdin until EOF or QUIT.
 --fake uses a simulated desktop. It does not select an offline model.
@@ -334,6 +368,7 @@ pub fn run_with_output_with_draw(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = drive_consent_for(a.mode, drive_allowed_from_env());
     cfg.auto_approve = a.auto_approve;
     cfg.confirm = if a.auto_approve {
         crate::safety::ConfirmPolicy::Approve
@@ -341,9 +376,22 @@ pub fn run_with_output_with_draw(
         crate::safety::ConfirmPolicy::Deny
     };
     cfg.hide_password_managers = !a.show_password_managers;
+    let forced_display = match a.display {
+        Some(n) => Some(
+            backends
+                .capture
+                .display_for_number(n)
+                .ok_or_else(|| format!("display {n} not found"))?,
+        ),
+        None => None,
+    };
+    let mut overlay_monitor = None;
     if let Some(name) = &a.private {
-        // Select once. Capture still checks the bound instance on every frame.
-        let display = if picks_private_display(cfg.platform.as_deref()) {
+        // Select once. On Windows the window list is already restricted to
+        // the bound HWND for this app. Explicit --display always wins.
+        let display = if let Some(d) = forced_display {
+            d
+        } else if picks_private_display(cfg.platform.as_deref()) {
             match backends.capture.displays().as_slice() {
                 [] => return Err("no display".into()),
                 [only] => only.id,
@@ -363,6 +411,12 @@ pub fn run_with_output_with_draw(
             binding: hooks.target,
             name: name.clone(),
         };
+        if cfg.platform.as_deref() == Some("windows") && (a.stdin || a.text.is_some()) {
+            let [x, y, w, h] = backends.capture.display_bounds(display).ok_or("unknown display")?;
+            overlay_monitor = Some(format!("OVERLAY_MONITOR {x:.0} {y:.0} {w:.0} {h:.0}"));
+        }
+    } else if let Some(display) = forced_display {
+        cfg.scope = CaptureScope::FullScreen { display };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && !a.stdin && cfg.platform.as_deref() == Some("windows");
@@ -422,6 +476,14 @@ pub fn run_with_output_with_draw(
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
+    }
+    if let Some(monitor) = overlay_monitor {
+        // A binding can disappear before the first grab. The bridge treats
+        // this event as a successful one-shot startup, and READY as a warm one.
+        if !sent {
+            return Err("target_not_shown".into());
+        }
+        output(monitor);
     }
     let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
     if a.stdin {
@@ -582,6 +644,40 @@ impl OwnTask {
     }
 }
 
+/// Parsed line from a persistent `--stdin` session pipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StdinControl {
+    Command(String),
+    Approve(String),
+    Deny(String),
+    CancelTask,
+    Quit,
+}
+
+fn parse_stdin_control(raw: &str) -> Option<StdinControl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((v, r)) => (v, r.trim()),
+        None => (trimmed, ""),
+    };
+    match verb.to_ascii_uppercase().as_str() {
+        "QUIT" | "EXIT" if rest.is_empty() => Some(StdinControl::Quit),
+        "CANCEL_TASK" if rest.is_empty() => Some(StdinControl::CancelTask),
+        "APPROVE" if !rest.is_empty() => Some(StdinControl::Approve(rest.to_string())),
+        "DENY" if !rest.is_empty() => Some(StdinControl::Deny(rest.to_string())),
+        _ => Some(StdinControl::Command(trimmed.to_string())),
+    }
+}
+
+fn flush_overlay_events<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) {
+    for ev_line in c.take_overlay_events() {
+        output(ev_line);
+    }
+}
+
 /// Persistent `--stdin` session loop: keeps WebSocket, capture, UIA and hooks
 /// warm across commands, printing `READY` once connected and `TASK_OK` /
 /// `TASK_ERR <msg>` after each command finishes.
@@ -610,50 +706,94 @@ fn run_stdin_loop<T: Transport>(
         })
         .map_err(|e| format!("failed to start stdin reader: {e}"))?;
 
+    run_stdin_loop_with_rx(c, budget, repaint, window_changed, &rx, output)
+}
+
+fn run_stdin_loop_with_rx<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    repaint: Duration,
+    window_changed: &mut dyn FnMut() -> bool,
+    rx: &mpsc::Receiver<String>,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    c.set_interactive_confirm(!c.cfg.auto_approve);
     output("READY".into());
     let mut seen_tasks: HashSet<String> = HashSet::new();
-    let mut last_capture = Instant::now();
-    const FRESH_CAPTURE_TTL: Duration = Duration::from_millis(250);
+    let mut queued_cmds: VecDeque<String> = VecDeque::new();
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(8)) {
+        let next_msg = if let Some(queued) = queued_cmds.pop_front() {
+            Ok(queued)
+        } else {
+            rx.recv_timeout(Duration::from_millis(8))
+        };
+        match next_msg {
             Ok(raw) => {
-                let cmd = raw.trim();
-                if cmd.is_empty() {
-                    continue;
-                }
-                if cmd.eq_ignore_ascii_case("QUIT") || cmd.eq_ignore_ascii_case("EXIT") {
-                    break;
-                }
+                let cmd = match parse_stdin_control(&raw) {
+                    None => continue,
+                    Some(StdinControl::Quit) => break,
+                    Some(StdinControl::CancelTask) => {
+                        let _ = c.cancel_task();
+                        flush_overlay_events(c, output);
+                        continue;
+                    }
+                    Some(StdinControl::Approve(id)) => {
+                        let _ = c.resolve_confirm(&id, true);
+                        flush_overlay_events(c, output);
+                        continue;
+                    }
+                    Some(StdinControl::Deny(id)) => {
+                        let _ = c.resolve_confirm(&id, false);
+                        flush_overlay_events(c, output);
+                        continue;
+                    }
+                    Some(StdinControl::Command(cmd)) => cmd,
+                };
                 c.results.clear();
                 c.said.clear();
                 c.log.clear();
 
                 // Reuse the just-captured frame if it is still fresh (<250ms),
                 // otherwise take a fresh frame + UIA table on the open stream.
-                if last_capture.elapsed() >= FRESH_CAPTURE_TTL {
-                    if let Err(e) = c.capture_once() {
-                        output(format!("TASK_ERR capture failed: {e}"));
-                        continue;
+                if !c.has_fresh_frame(Instant::now()) {
+                    match c.capture_once() {
+                        Ok(false) if c.cfg.platform.as_deref() == Some("windows") && c.cfg.scope.binding().is_some() => {
+                            // Never plan against the last frame of a missing window.
+                            output("TASK_ERR target_not_shown".into());
+                            break;
+                        }
+                        Err(e) => {
+                            output(format!("TASK_ERR capture failed: {e}"));
+                            continue;
+                        }
+                        Ok(_) => {}
                     }
                     for line in log_lines("capture", c.log.drain(..)) {
                         output(line);
                     }
                 }
-                if let Err(e) = c.send_text(cmd) {
+                if let Err(e) = c.send_text(&cmd) {
                     output(format!("TASK_ERR {e}"));
                     return Err(e);
                 }
                 let start = Instant::now();
-                let outcome = wait_for_task_watching_with_repaint(
+                let mut quit_requested = false;
+                let outcome = wait_for_task_with_control(
                     c,
                     budget,
                     || start.elapsed(),
                     window_changed,
                     repaint,
                     &mut seen_tasks,
+                    Some(ControlCtx {
+                        rx,
+                        queued_cmds: &mut queued_cmds,
+                        output,
+                        quit_requested: &mut quit_requested,
+                    }),
                 );
-                last_capture = Instant::now();
+                flush_overlay_events(c, output);
                 let released = c.release_input();
                 for r in &c.results {
                     output(result_line(r));
@@ -677,7 +817,7 @@ fn run_stdin_loop<T: Transport>(
                     Ok(()) => output("TASK_OK".into()),
                     Err(e) => output(format!("TASK_ERR {e}")),
                 }
-                if c.stopped() {
+                if c.stopped() || quit_requested {
                     break;
                 }
             }
@@ -687,6 +827,8 @@ fn run_stdin_loop<T: Transport>(
                     output("stopped: Esc pressed twice".into());
                     break;
                 }
+                let _ = c.expire_confirm();
+                flush_overlay_events(c, output);
                 c.keep_alive(Duration::from_millis(10));
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -715,20 +857,82 @@ fn wait_for_task_watching<T: Transport>(
     wait_for_task_watching_with_repaint(c, budget, elapsed, window_changed, Duration::from_millis(250), &mut seen)
 }
 
+struct ControlCtx<'a, F: FnMut(String)> {
+    rx: &'a mpsc::Receiver<String>,
+    queued_cmds: &'a mut VecDeque<String>,
+    output: &'a mut F,
+    quit_requested: &'a mut bool,
+}
+
 fn wait_for_task_watching_with_repaint<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+    window_changed: &mut dyn FnMut() -> bool,
+    repaint: Duration,
+    seen_tasks: &mut HashSet<String>,
+) -> Result<(), String> {
+    wait_for_task_with_control::<T, fn(String)>(c, budget, elapsed, window_changed, repaint, seen_tasks, None)
+}
+
+fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     window_changed: &mut dyn FnMut() -> bool,
     repaint: Duration,
     seen_tasks: &mut HashSet<String>,
+    mut control: Option<ControlCtx<'_, F>>,
 ) -> Result<(), String> {
     const PERIOD: Duration = Duration::from_secs(1);
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
-    let mut last_frame = Duration::ZERO;
+    // Throttle attempts even while the target is away. Only capture_once
+    // can mark a frame fresh enough for reuse by the next stdin command.
+    let mut last_attempt = Duration::ZERO;
     let mut own = OwnTask::default();
     loop {
+        if let Some(ctx) = control.as_mut() {
+            loop {
+                match ctx.rx.try_recv() {
+                    Ok(raw) => match parse_stdin_control(&raw) {
+                        None => {}
+                        Some(StdinControl::Approve(id)) => {
+                            c.resolve_confirm(&id, true)?;
+                            flush_overlay_events(c, ctx.output);
+                        }
+                        Some(StdinControl::Deny(id)) => {
+                            c.resolve_confirm(&id, false)?;
+                            flush_overlay_events(c, ctx.output);
+                        }
+                        Some(StdinControl::CancelTask) => {
+                            c.cancel_task()?;
+                            flush_overlay_events(c, ctx.output);
+                            if let Some(k) = own.key() {
+                                seen_tasks.insert(k);
+                            }
+                            return Err("task cancelled".into());
+                        }
+                        Some(StdinControl::Quit) => {
+                            let _ = c.cancel_task();
+                            flush_overlay_events(c, ctx.output);
+                            *ctx.quit_requested = true;
+                            return Err("quit".into());
+                        }
+                        Some(StdinControl::Command(next)) => ctx.queued_cmds.push_back(next),
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let _ = c.cancel_task();
+                        flush_overlay_events(c, ctx.output);
+                        *ctx.quit_requested = true;
+                        return Err("stdin closed".into());
+                    }
+                }
+            }
+            c.expire_confirm()?;
+            flush_overlay_events(c, ctx.output);
+        }
         let now = elapsed();
         let remaining = budget.saturating_sub(now);
         if remaining.is_zero() {
@@ -744,10 +948,13 @@ fn wait_for_task_watching_with_repaint<T: Transport>(
             response
                 .unwrap_or(regular)
                 .min(regular.saturating_add(repaint))
-                .max(last_frame.saturating_add(repaint))
+                .max(last_attempt.saturating_add(repaint))
         };
         let timeout = remaining.min(due(response).saturating_sub(now));
         let event = c.pump(timeout.min(Duration::from_millis(15)))?;
+        if let Some(ctx) = control.as_mut() {
+            flush_overlay_events(c, ctx.output);
+        }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -778,7 +985,7 @@ fn wait_for_task_watching_with_repaint<T: Transport>(
         if now >= budget {
             break;
         }
-        let actions = c.take_background_actions();
+        let actions = c.take_repaint_actions();
         if actions != 0 {
             // In a burst the first visible change can belong to the preceding
             // command. Give the last one a second frame interval to show up.
@@ -802,9 +1009,9 @@ fn wait_for_task_watching_with_repaint<T: Transport>(
             c.capture_once()?;
             // A regular capture may have preceded the last action's repaint.
             response = response.filter(|at| *at > now);
-            last_frame = elapsed();
+            last_attempt = elapsed();
             if now >= regular {
-                regular = last_frame.saturating_add(PERIOD);
+                regular = last_attempt.saturating_add(PERIOD);
             }
         }
     }
@@ -1678,6 +1885,10 @@ mod tests {
     // A transport on the runner's clock. A read advances to the next event
     // or its timeout, so a second of idle time needs no wall-clock sleep.
     fn frame_times(mode: Mode, batches: &[(u64, &[&str])], done: u64) -> Vec<u128> {
+        frame_times_with_repaint(mode, batches, done, 250)
+    }
+
+    fn frame_times_with_repaint(mode: Mode, batches: &[(u64, &[&str])], done: u64, repaint_ms: u64) -> Vec<u128> {
         use crate::privacy::AxNode;
         use crate::protocol::{encode, ev};
         use crate::transport::Incoming;
@@ -1748,6 +1959,7 @@ mod tests {
         });
         let mut cfg = ClientConfig::new("test");
         cfg.mode = mode;
+        cfg.drive_consent = mode == Mode::Drive;
         cfg.scope = CaptureScope::Private {
             display: 1,
             binding: FAKE_TARGET,
@@ -1761,7 +1973,15 @@ mod tests {
         let mut c = Client::new(cfg, t, backends);
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
-        wait_for_task(&mut c, Duration::from_secs(2), || now.get()).unwrap();
+        wait_for_task_watching_with_repaint(
+            &mut c,
+            Duration::from_secs(2),
+            || now.get(),
+            &mut || false,
+            Duration::from_millis(repaint_ms),
+            &mut HashSet::new(),
+        )
+        .unwrap();
         drop(c);
         frames
     }
@@ -1905,6 +2125,18 @@ mod tests {
     }
 
     #[test]
+    fn private_drive_and_background_repaint_once_after_each_burst() {
+        for mode in [Mode::Drive, Mode::Background] {
+            let run = |batches: &[(u64, &[&str])]| frame_times_with_repaint(mode, batches, 1100, 80);
+            assert_eq!(run(&[(20, &["click 44 44"])]), [0, 100, 1000]);
+            assert_eq!(run(&[(20, &["press #1", "press tab"])]), [0, 180, 1000]);
+            assert_eq!(run(&[(20, &["press x"]), (60, &["press y"])]), [0, 220, 1000]);
+            assert_eq!(run(&[(950, &["press x"])]), [0, 1030]);
+            assert_eq!(run(&[(20, &["move 5 5", "click -1 -1", "done"])]), [0, 1000]);
+        }
+    }
+
+    #[test]
     fn no_extra_frame_for_finished_refused_or_simulated_actions() {
         let click = &[(0, &["click 44 44"][..])];
         assert_eq!(frame_times(Mode::Background, click, 250), [0]);
@@ -1930,6 +2162,66 @@ mod tests {
         assert!(picks_private_display(platform("freefall-windows/0.2.0").as_deref()));
         assert!(!picks_private_display(platform("freefall-macos/0.2.0").as_deref()));
         assert!(!picks_private_display(None));
+    }
+
+    #[test]
+    fn windows_overlay_reports_the_actual_auto_or_explicit_private_monitor() {
+        use crate::backend::{Capture, Frame};
+        use crate::privacy::CapturePlan;
+
+        struct Monitors;
+        impl Capture for Monitors {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                [[0.0, 0.0], [-1280.0, -100.0]]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, origin)| DisplayInfo {
+                        id: i as u32 + 1,
+                        origin,
+                        width_pt: 1280.0,
+                        height_pt: 800.0,
+                        scale: 1.0,
+                    })
+                    .collect()
+            }
+            fn display_for_number(&self, number: u32) -> Option<u32> {
+                (number == 3).then_some(1)
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.displays()
+                    .into_iter()
+                    .find(|d| d.id == display)
+                    .map(|d| [d.origin[0], d.origin[1], d.width_pt, d.height_pt])
+            }
+            fn windows(&self) -> Vec<WindowInfo> {
+                vec![WindowInfo {
+                    owner: FAKE_TARGET,
+                    rect: [-600.0, 100.0, 800.0, 500.0],
+                    on_screen: true,
+                }]
+            }
+            fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+                assert_eq!(plan.region[0] < 0.0, display == 2);
+                let mut capture = fakes::FakeCapture::new();
+                capture.owner = Some(FAKE_TARGET);
+                capture.grab(display, plan)
+            }
+        }
+
+        for (display, expected) in [
+            (None, "OVERLAY_MONITOR -1280 -100 1280 800"),
+            (Some(3), "OVERLAY_MONITOR 0 0 1280 800"),
+        ] {
+            let (url, brain) = stub_brain(anthropic_brain());
+            let mut args = parse_args(&s(&["--brain", &url, "--private", "Fixture", "--text", "hi"])).unwrap();
+            args.display = display;
+            let mut backends = fakes::backends(Some(FAKE_TARGET)).0;
+            backends.capture = Box::new(Monitors);
+            let out = run("freefall-windows/0.2", &args, backends).unwrap();
+            let monitors: Vec<_> = out.iter().filter(|s| s.starts_with("OVERLAY_MONITOR")).collect();
+            assert_eq!(monitors, [expected]);
+            assert_eq!(brain.join().unwrap().frames, 1);
+        }
     }
 
     #[test]
@@ -2032,5 +2324,225 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn local_drive_opt_in_enables_drive_consent_only_for_drive_mode() {
+        assert!(drive_allowed_value(Some("1")));
+        assert!(drive_allowed_value(Some("true")));
+        assert!(drive_allowed_value(Some("TRUE")));
+        assert!(!drive_allowed_value(None));
+        assert!(!drive_allowed_value(Some("")));
+        assert!(!drive_allowed_value(Some("0")));
+        assert!(!drive_allowed_value(Some("false")));
+
+        assert!(drive_consent_for(Mode::Drive, true));
+        assert!(!drive_consent_for(Mode::Drive, false));
+        assert!(!drive_consent_for(Mode::Background, true));
+        assert!(!drive_consent_for(Mode::DryRun, true));
+        assert!(!drive_consent_for(Mode::Guide, true));
+
+        assert_eq!(parse_args(&s(&["--display", "3"])).unwrap().display, Some(3));
+        assert!(parse_args(&s(&["--display", "0"])).is_err());
+        assert!(parse_args(&s(&["--display", "nope"])).is_err());
+        assert_eq!(
+            parse_args(&s(&["--window", "excalidraw"])).unwrap().window.as_deref(),
+            Some("excalidraw")
+        );
+        assert!(parse_args(&s(&["--window", "   "])).is_err());
+    }
+
+    #[test]
+    fn parse_stdin_control_distinguishes_confirm_cancel_quit_and_commands() {
+        assert_eq!(parse_stdin_control("   "), None);
+        assert_eq!(parse_stdin_control("QUIT"), Some(StdinControl::Quit));
+        assert_eq!(parse_stdin_control("exit"), Some(StdinControl::Quit));
+        assert_eq!(
+            parse_stdin_control("CANCEL_TASK"),
+            Some(StdinControl::CancelTask)
+        );
+        assert_eq!(
+            parse_stdin_control("approve k_1"),
+            Some(StdinControl::Approve("k_1".into()))
+        );
+        assert_eq!(
+            parse_stdin_control("DENY k_2"),
+            Some(StdinControl::Deny("k_2".into()))
+        );
+        assert_eq!(
+            parse_stdin_control("open a new tab"),
+            Some(StdinControl::Command("open a new tab".into()))
+        );
+        assert_eq!(
+            parse_stdin_control("APPROVE"),
+            Some(StdinControl::Command("APPROVE".into()))
+        );
+    }
+
+    #[test]
+    fn windows_missing_private_window_never_certifies_startup_or_submits_work() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+
+        let (url, brain) = stub_brain(anthropic_brain());
+        let args = parse_args(&s(&["--brain", &url, "--private", "Fixture", "--text", "hi"])).unwrap();
+        let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+        handles.windows.borrow_mut().clear();
+        let mut out = Vec::new();
+        let result = run_with_output("freefall-windows/0.2", &args, backends, RunHooks::fake(), |l| {
+            out.push(l)
+        });
+        assert_eq!(result.unwrap_err(), "target_not_shown");
+        assert!(!out.iter().any(|l| l.starts_with("OVERLAY_MONITOR") || l == "READY"));
+        assert!(!brain.join().unwrap().kinds.iter().any(|k| k == ev::INPUT_TEXT_APPEND));
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("freefall-windows/0.2");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let created = serde_json::json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        handles.windows.borrow_mut().clear();
+        let (tx, rx) = mpsc::channel();
+        for line in ["first", "queued", "QUIT"] {
+            tx.send(line.to_owned()).unwrap();
+        }
+        out.clear();
+        run_stdin_loop_with_rx(
+            &mut c,
+            Duration::from_secs(1),
+            Duration::from_millis(80),
+            &mut || false,
+            &rx,
+            &mut |l| out.push(l),
+        )
+        .unwrap();
+        assert_eq!(out, ["READY", "TASK_ERR target_not_shown"]);
+        while let Some(Incoming::Text(line)) = brain.recv(Duration::ZERO).unwrap() {
+            assert!(!line.contains(ev::INPUT_TEXT_APPEND));
+        }
+    }
+
+    #[test]
+    fn stdin_loop_handles_interactive_confirm_and_mid_task_cancel() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("freefall-windows/0.2"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap(); // session.create
+
+        // The real runner primes the stdin loop with a successful capture.
+        assert!(c.capture_once().unwrap());
+        while brain.recv(Duration::ZERO).unwrap().is_some() {}
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let brain_thread = std::thread::spawn(move || {
+            // Task 1: sends confirm.request, expects approved=true, then finishes.
+            let Some(Incoming::Text(_)) = brain.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("expected first input.text.append");
+            };
+            brain
+                .send_text(encode(
+                    ev::TASK_UPDATED,
+                    Some("s_1"),
+                    0.1,
+                    2,
+                    &json!({"task_id": 1, "state": "active", "title": "t1", "origin": "user"}),
+                ))
+                .unwrap();
+            brain
+                .send_text(encode(
+                    ev::CONFIRM_REQUEST,
+                    Some("s_1"),
+                    0.2,
+                    3,
+                    &json!({"confirm_id": "k_1", "summary": "click send", "countdown_s": 5.0}),
+                ))
+                .unwrap();
+            let Some(Incoming::Text(reply_raw)) = brain.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("expected confirm.reply");
+            };
+            let reply: Value = serde_json::from_str(&reply_raw).unwrap();
+            assert_eq!(reply["type"], ev::CONFIRM_REPLY);
+            assert_eq!(reply["data"]["confirm_id"], "k_1");
+            assert_eq!(reply["data"]["approved"], true);
+            brain
+                .send_text(encode(
+                    ev::TASK_UPDATED,
+                    Some("s_1"),
+                    0.3,
+                    4,
+                    &json!({"task_id": 1, "state": "done", "title": "t1", "origin": "user"}),
+                ))
+                .unwrap();
+
+            // Task 2: expects mid-task CANCEL_TASK to send input.nack (user-input).
+            let Some(Incoming::Text(_)) = brain.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("expected second input.text.append");
+            };
+            brain
+                .send_text(encode(
+                    ev::TASK_UPDATED,
+                    Some("s_1"),
+                    0.4,
+                    5,
+                    &json!({"task_id": 2, "state": "active", "title": "t2", "origin": "user"}),
+                ))
+                .unwrap();
+            let Some(Incoming::Text(nack_raw)) = brain.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("expected input.nack");
+            };
+            let nack: Value = serde_json::from_str(&nack_raw).unwrap();
+            assert_eq!(nack["type"], ev::INPUT_NACK);
+            assert_eq!(nack["data"]["scope"], "user-input");
+        });
+
+        let mut out = Vec::new();
+        let tx_bg = tx.clone();
+        let sender = std::thread::spawn(move || {
+            tx_bg.send("send the email".into()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            tx_bg.send("APPROVE k_1".into()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            tx_bg.send("do a long task".into()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            tx_bg.send("CANCEL_TASK".into()).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            tx_bg.send("QUIT".into()).unwrap();
+        });
+
+        run_stdin_loop_with_rx(
+            &mut c,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            &mut || false,
+            &rx,
+            &mut |line| out.push(line),
+        )
+        .unwrap();
+        sender.join().unwrap();
+        brain_thread.join().unwrap();
+
+        assert!(!c.stopped(), "session stays warm after CANCEL_TASK");
+        assert!(out.contains(&"READY".into()), "{out:?}");
+        assert!(out.contains(&"OVERLAY_CONFIRM k_1 5 click send".into()), "{out:?}");
+        assert!(out.contains(&"OVERLAY_CONFIRM_CLEAR k_1".into()), "{out:?}");
+        assert!(out.contains(&"TASK_OK".into()), "{out:?}");
+        assert!(out.contains(&"TASK_ERR task cancelled".into()), "{out:?}");
     }
 }

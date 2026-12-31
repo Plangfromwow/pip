@@ -1,0 +1,30 @@
+[
+  {
+    "id": "PIP-PRO-01",
+    "name": "Keep wake name and work browser binding local to the profile",
+    "category": "targeting",
+    "channel": "voice",
+    "severity": "P0",
+    "source": "0a1c872d voice_to_brain.py dry run: Hey Nova, click refresh was ignored and Hey Pip, switch to work browser queued a Chrome task",
+    "failure_mode": "A personal app name was treated as a task in the previous window.",
+    "anti_pattern": "Editing global aliases for one user or checking a spoken switch acknowledgement.",
+    "check": {"op": "profile_binding", "params": {"targets": ["brave", "firefox", "brave"]}},
+    "probe": "profile_binding",
+    "oracle": {"targets": ["brave", "firefox", "brave"], "unwanted_tasks": 0, "wrong_wakes": 0},
+    "wrong": {"targets": ["chrome", "chrome", "chrome"], "unwanted_tasks": 1, "wrong_wakes": 0}
+  },
+  {
+    "id": "PIP-T3-01",
+    "name": "Route a dictated handoff only to the configured T3 project after confirmation",
+    "category": "safety",
+    "channel": "voice",
+    "severity": "P0",
+    "source": "0a1c872d voice_to_brain.py dry run: hey pip send to T3: inspect the selection produced one Chrome task",
+    "failure_mode": "An explicit T3 request went to the desktop client instead of the intended project.",
+    "anti_pattern": "Accepting a spoken success message or sending conversation history along with the task.",
+    "check": {"op": "handoff_route", "params": {"payload": "Inspect Report-Q4.pdf!"}},
+    "probe": "handoff_route",
+    "oracle": {"desktop_tasks": 0, "before_confirmation": 0, "stdin": ["Inspect Report-Q4.pdf!"], "correct_destination": true, "payload_in_argv": false},
+    "wrong": {"desktop_tasks": 1, "before_confirmation": 0, "stdin": [], "correct_destination": false, "payload_in_argv": false}
+  }
+]
