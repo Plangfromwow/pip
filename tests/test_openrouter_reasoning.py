@@ -54,6 +54,13 @@ def provider(model="google/gemini-3.8-flash"):
     return OpenRouterProvider(model, "sk-or-test", "https://openrouter.ai/api/v1")
 
 
+def test_deepseek_flash_uses_norm1000_coordinates():
+    assert provider("deepseek/deepseek-v4.1-flash-1214").coordinate_space == "norm1000"
+    assert provider("~deepseek/deepseek-flash-latest").coordinate_space == "norm1000"
+    assert provider("deepseek/deepseek-v4-pro").coordinate_space == "pixels"
+    assert provider("anthropic/claude-haiku-5.5").coordinate_space == "pixels"
+
+
 def test_reasoning_off_by_default():
     text, (body,) = run(provider("google/gemini-3.1-flash-lite"), [sse("click 1 2")])
     assert text == "click 1 2"

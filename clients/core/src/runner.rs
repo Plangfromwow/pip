@@ -3,7 +3,7 @@
 //! ```text
 //! freefall-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
-//!                  [--yes] [--show-password-managers]
+//!                  [--yes] [--auto-approve] [--show-password-managers]
 //! ```
 //!
 //! Password manager windows are blacked out of every frame unless
@@ -12,13 +12,18 @@
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies every confirmation unless `--auto-approve`
+//! is given, which answers each `confirm.request` with `approved: true`.
 
+use std::collections::HashSet;
+use std::io::BufRead;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::consent;
 use crate::disclosure;
+use crate::draw::DrawSink;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
@@ -37,9 +42,20 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Answer every `confirm.request` from the brain with `approved: true`
+    /// (`--auto-approve`). Off by default: headless confirmations are denied.
+    pub auto_approve: bool,
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Persistent multi-task mode (`--stdin`): keep one WebSocket session,
+    /// capture stream, UIA client, and input monitor alive and read one
+    /// command per line from stdin until EOF or `QUIT`.
+    pub stdin: bool,
+    /// Optional post-action repaint capture delay in milliseconds (`--repaint-ms`).
+    pub repaint_ms: Option<u64>,
+    /// Optional encoded frame max edge in pixels (`--max-edge`, e.g. 480 for text-only providers).
+    pub max_edge: Option<u32>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -51,7 +67,11 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        auto_approve: false,
         show_password_managers: false,
+        stdin: false,
+        repaint_ms: None,
+        max_edge: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -68,8 +88,22 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--repaint-ms" => {
+                let ms: u64 = value()?
+                    .parse()
+                    .map_err(|_| "--repaint-ms must be a non-negative integer")?;
+                a.repaint_ms = Some(ms.clamp(20, 2000));
+            }
+            "--max-edge" => {
+                let px: u32 = value()?
+                    .parse()
+                    .map_err(|_| "--max-edge must be a positive integer")?;
+                a.max_edge = Some(px.clamp(160, 4096));
+            }
+            "--stdin" => a.stdin = true,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--auto-approve" => a.auto_approve = true,
             "--show-password-managers" => a.show_password_managers = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -93,6 +127,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
+    }
+    if a.stdin && a.text.is_some() {
+        return Err("--stdin cannot be combined with --text".into());
     }
     Ok(a)
 }
@@ -123,9 +160,11 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
-Without --text, check the brain connection and exit. The default mode is dry-run.
---fake uses a simulated desktop. It does not select an offline model.";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stdin] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--repaint-ms MS] [--max-edge PX] [--yes] [--auto-approve] [--show-password-managers]
+Without --text or --stdin, check the brain connection and exit. The default mode is dry-run.
+--stdin keeps one warm session alive and runs one command per line from stdin until EOF or QUIT.
+--fake uses a simulated desktop. It does not select an offline model.
+--yes accepts the brain's data recipients. --auto-approve answers confirm.request with approved=true (default: deny).";
 
 /// Handle help and argument errors before opening any desktop backend.
 pub fn cli_args() -> Result<Args, i32> {
@@ -267,11 +306,26 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_output_with_draw(client_name, a, backends, hooks, output, None)
+}
+
+/// [`run_with_output`] with an optional drawing sink (the Windows overlay).
+/// Only when `draw_sink` is given does the session advertise the `draw`
+/// capability and route `x-draw` lines to it; `None` behaves exactly like
+/// [`run_with_output`].
+pub fn run_with_output_with_draw(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
+    draw_sink: Option<Box<dyn DrawSink>>,
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
+    if (a.text.is_some() || a.stdin) && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
     let mut cfg = ClientConfig::new(client_name);
@@ -280,6 +334,12 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.auto_approve = a.auto_approve;
+    cfg.confirm = if a.auto_approve {
+        crate::safety::ConfirmPolicy::Approve
+    } else {
+        crate::safety::ConfirmPolicy::Deny
+    };
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -305,8 +365,11 @@ pub fn run_with_output(
         };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
-    let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
+    let windows_probe = a.fake && a.text.is_none() && !a.stdin && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
+    if let Some(sink) = draw_sink {
+        c.set_draw_sink(sink);
+    }
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
@@ -329,10 +392,10 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.text.is_none() && !a.stdin {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // The brain has no key for its model: say how to fix it first, before the
     // consent question and the first capture (public #2555), instead of only
     // after both. The run goes on: instant commands ("scroll down", "type
@@ -360,14 +423,23 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
+    if a.stdin {
+        let repaint = Duration::from_millis(a.repaint_ms.unwrap_or(80));
+        return run_stdin_loop(&mut c, Duration::from_secs(a.seconds), repaint, &mut *window_changed, &mut output);
+    }
+    let text = a.text.as_deref().unwrap_or_default();
+    let repaint = Duration::from_millis(a.repaint_ms.unwrap_or(250));
     c.send_text(text)?;
     let start = Instant::now();
-    let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
-    let outcome = wait_for_task_watching(
+    let mut seen_tasks = HashSet::new();
+    let outcome = wait_for_task_watching_with_repaint(
         &mut c,
         Duration::from_secs(a.seconds),
         || start.elapsed(),
         &mut *window_changed,
+        repaint,
+        &mut seen_tasks,
     );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
@@ -485,20 +557,143 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
 /// planned (`task add ...`) is never it, so its done does not end the run.
 /// A brain that sends no origin: the first task announced, as before.
 #[derive(Default)]
-struct OwnTask(Option<serde_json::Value>);
+struct OwnTask {
+    id: Option<serde_json::Value>,
+}
 
 impl OwnTask {
-    /// Whether `t` is the request's own task (and remember it if it is the first).
-    fn is_own(&mut self, t: &crate::protocol::TaskUpdated) -> bool {
-        match &self.0 {
+    /// Whether `t` is the request's own task (and remember it if it is the first),
+    /// ignoring task IDs already completed earlier in a persistent `--stdin` session.
+    fn is_own(&mut self, t: &crate::protocol::TaskUpdated, seen: &HashSet<String>) -> bool {
+        let key = t.task_id.to_string();
+        match &self.id {
             Some(id) => *id == t.task_id,
             None if t.origin.as_deref() == Some("model") => false,
+            None if seen.contains(&key) => false,
             None => {
-                self.0 = Some(t.task_id.clone());
+                self.id = Some(t.task_id.clone());
                 true
             }
         }
     }
+
+    fn key(&self) -> Option<String> {
+        self.id.as_ref().map(|v| v.to_string())
+    }
+}
+
+/// Persistent `--stdin` session loop: keeps WebSocket, capture, UIA and hooks
+/// warm across commands, printing `READY` once connected and `TASK_OK` /
+/// `TASK_ERR <msg>` after each command finishes.
+fn run_stdin_loop<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    repaint: Duration,
+    window_changed: &mut dyn FnMut() -> bool,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("freefall-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("failed to start stdin reader: {e}"))?;
+
+    output("READY".into());
+    let mut seen_tasks: HashSet<String> = HashSet::new();
+    let mut last_capture = Instant::now();
+    const FRESH_CAPTURE_TTL: Duration = Duration::from_millis(250);
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(8)) {
+            Ok(raw) => {
+                let cmd = raw.trim();
+                if cmd.is_empty() {
+                    continue;
+                }
+                if cmd.eq_ignore_ascii_case("QUIT") || cmd.eq_ignore_ascii_case("EXIT") {
+                    break;
+                }
+                c.results.clear();
+                c.said.clear();
+                c.log.clear();
+
+                // Reuse the just-captured frame if it is still fresh (<250ms),
+                // otherwise take a fresh frame + UIA table on the open stream.
+                if last_capture.elapsed() >= FRESH_CAPTURE_TTL {
+                    if let Err(e) = c.capture_once() {
+                        output(format!("TASK_ERR capture failed: {e}"));
+                        continue;
+                    }
+                    for line in log_lines("capture", c.log.drain(..)) {
+                        output(line);
+                    }
+                }
+                if let Err(e) = c.send_text(cmd) {
+                    output(format!("TASK_ERR {e}"));
+                    return Err(e);
+                }
+                let start = Instant::now();
+                let outcome = wait_for_task_watching_with_repaint(
+                    c,
+                    budget,
+                    || start.elapsed(),
+                    window_changed,
+                    repaint,
+                    &mut seen_tasks,
+                );
+                last_capture = Instant::now();
+                let released = c.release_input();
+                for r in &c.results {
+                    output(result_line(r));
+                }
+                for s in &c.said {
+                    output(format!("say: {s}"));
+                }
+                if c.stopped() {
+                    output("stopped: Esc pressed twice".into());
+                }
+                if !released.is_empty() {
+                    output(format!("released: {}", released.join(", ")));
+                }
+                for hint in c.refusal_hints() {
+                    output(hint);
+                }
+                for line in log_lines("log", c.log.drain(..)) {
+                    output(line);
+                }
+                match outcome {
+                    Ok(()) => output("TASK_OK".into()),
+                    Err(e) => output(format!("TASK_ERR {e}")),
+                }
+                if c.stopped() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                c.poll_user()?;
+                if c.stopped() {
+                    output("stopped: Esc pressed twice".into());
+                    break;
+                }
+                c.keep_alive(Duration::from_millis(10));
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = c.release_input();
+    Ok(())
 }
 
 /// Answer the brain until the request's own task ends. `Ok` when it is done
@@ -509,14 +704,25 @@ impl OwnTask {
 ///
 /// Captures as soon as `window_changed` says a window of the target was
 /// mapped or unmapped ([`RunHooks::window_changed`]).
+#[cfg(test)]
 fn wait_for_task_watching<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+    window_changed: &mut dyn FnMut() -> bool,
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    wait_for_task_watching_with_repaint(c, budget, elapsed, window_changed, Duration::from_millis(250), &mut seen)
+}
+
+fn wait_for_task_watching_with_repaint<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     window_changed: &mut dyn FnMut() -> bool,
+    repaint: Duration,
+    seen_tasks: &mut HashSet<String>,
 ) -> Result<(), String> {
-    // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
-    const REPAINT: Duration = Duration::from_millis(250);
     const PERIOD: Duration = Duration::from_secs(1);
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
@@ -537,18 +743,28 @@ fn wait_for_task_watching<T: Transport>(
         let due = |response: Option<Duration>| {
             response
                 .unwrap_or(regular)
-                .min(regular.saturating_add(REPAINT))
-                .max(last_frame.saturating_add(REPAINT))
+                .min(regular.saturating_add(repaint))
+                .max(last_frame.saturating_add(repaint))
         };
         let timeout = remaining.min(due(response).saturating_sub(now));
-        let event = c.pump(timeout.min(Duration::from_millis(100)))?;
+        let event = c.pump(timeout.min(Duration::from_millis(15)))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
+            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t, seen_tasks) => match t.state.as_str() {
+                "done" => {
+                    if let Some(k) = own.key() {
+                        seen_tasks.insert(k);
+                    }
+                    return Ok(());
+                }
+                "stopped" => {
+                    if let Some(k) = own.key() {
+                        seen_tasks.insert(k);
+                    }
+                    return Err("task stopped".into());
+                }
                 _ => {}
             },
             // The brain refused the request before any task existed: no task
@@ -567,9 +783,9 @@ fn wait_for_task_watching<T: Transport>(
             // In a burst the first visible change can belong to the preceding
             // command. Give the last one a second frame interval to show up.
             let delay = if actions > 1 || response.is_some() {
-                REPAINT * 2
+                repaint * 2
             } else {
-                REPAINT
+                repaint
             };
             response = Some(now.saturating_add(delay));
         }
@@ -591,6 +807,9 @@ fn wait_for_task_watching<T: Transport>(
                 regular = last_frame.saturating_add(PERIOD);
             }
         }
+    }
+    if let Some(k) = own.key() {
+        seen_tasks.insert(k);
     }
     Err(TASK_TIMEOUT.into())
 }
@@ -1242,6 +1461,14 @@ mod tests {
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);
+    }
+
+    #[test]
+    fn auto_approve_is_a_flag_off_by_default() {
+        assert!(parse_args(&s(&["--auto-approve"])).unwrap().auto_approve);
+        assert!(!parse_args(&s(&[])).unwrap().auto_approve);
+        assert!(!parse_args(&s(&["--yes"])).unwrap().auto_approve);
+        assert!(USAGE.contains("--auto-approve"));
     }
 
     #[test]

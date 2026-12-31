@@ -13,6 +13,7 @@ runs/
 .scratch/
 .tools/
 clients/windows/packaging/out/
+clients/target-*/
 .DS_Store
 *.egg-info/
 build/

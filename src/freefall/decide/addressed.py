@@ -62,10 +62,10 @@ UNSURE = 0.3
 TO_A_PERSON = 0.2
 NAMED_PERSON = 0.1
 
-# The product's name: "freefall, what is this", "hey freefall, open my mail".
-WAKE_WORDS = frozenset({"freefall"})
+# The product's name: "pip, what is this", "hey pip, open my mail".
+WAKE_WORDS = frozenset({"pip"})
 
-# Greetings before the wake word ("hola freefall, pon música").
+# Greetings before the wake word ("hola pip, pon música").
 GREETINGS = frozenset("there hello hola ehi ciao hallo oi ola salut bonjour привет".split())
 
 # Said before a request without changing it ("okay, so open the page").
@@ -495,7 +495,7 @@ def _about_the_computer(body: list[str], wh: str) -> bool:
 def _sentence(words: list[str]) -> float:
     n = len(words)
     # The wake word said to the computer: first or after a greeting, then a
-    # comma or a request ("hey freefall, open my mail"); last, after a comma.
+    # comma or a request ("hey pip, open my mail"); last, after a comma.
     for i, w in enumerate(words[:4]):
         if w in WAKE_WORDS:
             after = words[i + 1] if i + 1 < n else ","

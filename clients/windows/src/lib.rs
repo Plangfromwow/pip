@@ -67,7 +67,11 @@ pub fn main() -> i32 {
         Ok(a) => a,
         Err(code) => return code,
     };
-    let print = |line: String| println!("{line}");
+    let print = |line: String| {
+        use std::io::Write;
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    };
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
         // for one that already answers.
@@ -96,10 +100,9 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         ..a.clone()
     };
     let owner_token = ensured.owner_token;
-    // A run without --text only checks the connection: no capture backend,
-    // no input hooks; the fake ones stand in and no frame is sent. It still
-    // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    // A run without --text or --stdin only checks the connection: no capture
+    // backend, no input hooks; the fake ones stand in and no frame is sent.
+    let result = if a.text.is_none() && !a.stdin {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -149,8 +152,17 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         )?),
         None => None,
     };
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends_with_max_edge(
+        target,
+        a.mode == freefall_client_core::protocol::Mode::Background,
+        a.max_edge,
+    )?;
     let monitor = win::monitor::Monitor::start()?;
+    // Only real Windows runs attach the overlay, and lazily: the Win32 layered
+    // window + DIB is only spawned on the first actual draw command so startup
+    // and non-drawing tasks pay zero overlay cost.
+    let draw_sink: Option<Box<dyn freefall_client_core::draw::DrawSink>> =
+        Some(Box::new(win::draw_bridge::OverlayDrawSink::lazy()));
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
@@ -161,7 +173,7 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         owner_token,
         window_changed: None,
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    runner::run_with_output_with_draw(CLIENT_NAME, a, backends, hooks, output, draw_sink)
 }
 
 #[cfg(not(windows))]

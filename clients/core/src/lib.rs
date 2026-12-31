@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod consent;
 pub mod disclosure;
+pub mod draw;
 pub mod fakes;
 pub mod lines;
 pub mod media;
@@ -21,5 +22,6 @@ pub mod safety;
 pub mod session;
 pub mod transport;
 pub mod typed;
+pub mod usage;
 
 pub use session::{Client, ClientConfig};

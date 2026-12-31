@@ -28,7 +28,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
-from ..config import ConfigError, _is_loopback, host_kind
+from ..config import ConfigError, _is_loopback, host_kind, split_spec
 from ..private_dir import ensure_private_dir
 from ..redact import redact, redact_value
 from ..tasks import queue
@@ -531,13 +531,33 @@ async def serve(host, port, cfg, on_listening=None, allow_remote=False):
         else:
             control = await _start_unix_control(hub, path)
         async with control:
+            warm_task = None
             try:
                 # Only now is the port really ours: saying so earlier printed
                 # "listening" before a port already in use failed the bind (#1048).
                 if on_listening is not None:
                     on_listening()
+                # Pre-warm local CLI providers (e.g. `agy:`) at server startup so
+                # the very first voice command pays zero CLI/server boot latency.
+                if split_spec(cfg.provider)[0] == "agy" and os.environ.get("FREEFALL_AGY_WARM", "1").strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                ):
+                    from ..providers import get_provider
+
+                    async def _warm_agy():
+                        try:
+                            await get_provider(cfg.provider, cfg).warm()
+                        except Exception:
+                            pass
+
+                    warm_task = asyncio.create_task(_warm_agy())
                 await asyncio.Future()
             finally:
+                if warm_task is not None and not warm_task.done():
+                    warm_task.cancel()
                 # While the apps are still connected: held input is let go.
                 await hub.stop_sessions()
                 # Before the control server closes: it would wait for them.

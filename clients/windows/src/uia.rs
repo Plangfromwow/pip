@@ -268,6 +268,21 @@ pub fn read_subtree<E: Cached>(
     budget: &mut Budget,
     read: &mut dyn FnMut(&E, bool) -> UiaElement,
 ) -> Option<UiaElement> {
+    read_subtree_with_visibility(e, under_password, depth, view, budget, &mut |el, under, _listed| {
+        read(el, under)
+    })
+}
+
+/// Like [`read_subtree`], also telling `read` whether the element is visible/listed
+/// so backends can skip expensive live cross-process COM value queries on offscreen nodes.
+pub fn read_subtree_with_visibility<E: Cached>(
+    e: &E,
+    under_password: bool,
+    depth: usize,
+    view: Option<[i64; 4]>,
+    budget: &mut Budget,
+    read: &mut dyn FnMut(&E, bool, bool) -> UiaElement,
+) -> Option<UiaElement> {
     budget.seen += 1;
     let first_read = budget.seen <= MAX_NODES;
     let rect = e.rect();
@@ -286,13 +301,13 @@ pub fn read_subtree<E: Cached>(
             if budget.spent() {
                 break;
             }
-            children.extend(read_subtree(&c, under, depth + 1, view, budget, read));
+            children.extend(read_subtree_with_visibility(&c, under, depth + 1, view, budget, read));
         }
     }
     if !listed && !first_read && children.is_empty() {
         return None;
     }
-    let mut out = read(e, under_password);
+    let mut out = read(e, under_password, listed);
     out.offscreen = !listed;
     out.first_read = first_read;
     out.children = children;

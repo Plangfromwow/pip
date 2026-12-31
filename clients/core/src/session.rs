@@ -3,7 +3,7 @@
 //!
 //! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
 //! capture unless the user picks Private mode, confirmations denied by a
-//! client without UI, Esc twice stops everything.
+//! client without UI (unless `--auto-approve`), Esc twice stops everything.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends, TypedCheck};
+use crate::draw::{self, DrawShape, DrawSink};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -31,6 +32,10 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// `--auto-approve`: answer every `confirm.request` with `approved: true`
+    /// while the session is running (off by default: confirmations are denied
+    /// by a client without UI).
+    pub auto_approve: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -51,6 +56,7 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            auto_approve: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
@@ -299,6 +305,41 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Optional overlay sink for `x-draw` lines. Only attached when the
+    /// client draws (the Windows overlay), so sessions without one behave as
+    /// before and do not advertise the `draw` capability.
+    draw_sink: Option<Box<dyn DrawSink>>,
+}
+
+/// Format a `BrainEvent::Say` payload as a single-line `OVERLAY_SAY` entry.
+fn overlay_say_line(text: &str) -> Option<String> {
+    let single = text.replace(['\r', '\n'], " ");
+    let trimmed = single.trim();
+    (!trimmed.is_empty()).then(|| format!("OVERLAY_SAY {trimmed}"))
+}
+
+/// Format a posted pointer line as an `OVERLAY_POINTER` or `OVERLAY_CLICK`
+/// entry using the mapped desktop virtual-screen coordinates from `events`.
+fn overlay_pointer_line(line: &Line, events: &[plan::PlannedEvent]) -> Option<String> {
+    let verb = match line {
+        Line::Click { .. } | Line::Double { .. } => "OVERLAY_CLICK",
+        Line::Move { .. } | Line::Scroll { .. } | Line::Drag { .. } => "OVERLAY_POINTER",
+        _ => return None,
+    };
+    let (sx, sy) = events.iter().rev().find_map(|e| match e {
+        plan::PlannedEvent::MouseMove { x, y } => Some((x.round() as i64, y.round() as i64)),
+        _ => None,
+    })?;
+    Some(format!("{verb} {sx} {sy}"))
+}
+
+/// Write a live overlay protocol line directly to stdout and flush immediately
+/// so piped consumers (`voice_to_brain.py`) see it before `TASK_OK`/`TASK_ERR`.
+fn emit_overlay_line(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -346,6 +387,7 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            draw_sink: None,
         }
     }
 
@@ -409,6 +451,11 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.draw_sink.is_some() {
+            // Only clients with an overlay to draw on advertise `draw`; the
+            // default (no sink: --fake, Linux) keeps the previous capabilities.
+            capabilities.push("draw".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -664,7 +711,14 @@ impl<T: Transport> Client<T> {
                 }
                 self.labels.push(l.label.clone());
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                if self.draw_sink.is_some()
+                    && let Some(note) = overlay_say_line(&s.text)
+                {
+                    emit_overlay_line(&note);
+                }
+            }
             BrainEvent::Error(e) => self
                 .log
                 .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message))),
@@ -673,10 +727,15 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let auto_approve = self.cfg.auto_approve;
+                let approved = (auto_approve || self.cfg.confirm == ConfirmPolicy::Approve) && !self.stopped;
                 // The summary is the line asked about: a typed value prints as its length.
-                self.log
-                    .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
+                let summary = without_typed_text(&r.summary);
+                if auto_approve && approved {
+                    self.log.push(format!("auto-approved: {summary}"));
+                } else {
+                    self.log.push(format!("confirm {:?}: {}", approved, summary));
+                }
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
@@ -781,6 +840,19 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        // Drawings are shown on the client's overlay in every mode (Guide
+        // included) and never post input. Only lines parsed by the x-draw
+        // parser reach the sink; without an attached sink the old command
+        // handling (and its errors) is left untouched.
+        if let Some(cmd) = draw::parse_draw_line(&c.line)
+            && let Some(sink) = self.draw_sink.as_mut()
+        {
+            match &cmd.shape {
+                DrawShape::Clear => sink.clear(),
+                _ => sink.apply(&cmd)?,
+            }
+            return Ok(json!({ "via": "overlay" }));
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -861,6 +933,12 @@ impl<T: Transport> Client<T> {
             return Err(privacy::SECURE_FIELD.into());
         }
         let via = self.post(&c.cmd_id, &events, target)?;
+        if self.draw_sink.is_some()
+            && matches!(self.cfg.mode, Mode::Background | Mode::Drive)
+            && let Some(note) = overlay_pointer_line(&line, &events)
+        {
+            emit_overlay_line(&note);
+        }
         if !matches!(
             line,
             Line::Move { .. } | Line::Release { .. } | Line::Scroll { dx: 0, dy: 0, .. }
@@ -969,6 +1047,20 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Attach an optional overlay sink for `x-draw` lines. Must be called
+    /// before [`Client::start`] so `session.create` advertises the `draw`
+    /// capability. When attached, parsed draw lines are applied to the sink
+    /// and acknowledged with `observed.via = "overlay"`; they never post input.
+    /// A single user Esc clears the sink.
+    pub fn set_draw_sink(&mut self, sink: Box<dyn DrawSink>) {
+        self.draw_sink = Some(sink);
+    }
+
+    /// Whether a draw sink (overlay) is attached.
+    pub fn has_draw_sink(&self) -> bool {
+        self.draw_sink.is_some()
     }
 
     /// Feed everything the user did since the last poll to the session.
@@ -1144,6 +1236,13 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        // One Esc clears the drawings; Esc twice still stops everything below.
+        if e.tag != safety::EVENT_TAG
+            && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true })
+            && let Some(sink) = self.draw_sink.as_mut()
+        {
+            sink.clear();
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -1341,5 +1440,203 @@ mod tests {
         let err = c.start(Duration::from_millis(30)).expect_err("nothing was sent");
         assert!(err.contains("no session.created"), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    struct RecordingSink {
+        applied: std::rc::Rc<std::cell::RefCell<Vec<crate::draw::DrawCommand>>>,
+        clears: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl DrawSink for RecordingSink {
+        fn apply(&mut self, cmd: &crate::draw::DrawCommand) -> Result<(), String> {
+            self.applied.borrow_mut().push(cmd.clone());
+            Ok(())
+        }
+        fn clear(&mut self) {
+            self.clears.set(self.clears.get() + 1);
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn recording_sink() -> (
+        Box<dyn DrawSink>,
+        std::rc::Rc<std::cell::RefCell<Vec<crate::draw::DrawCommand>>>,
+        std::rc::Rc<std::cell::Cell<usize>>,
+    ) {
+        let applied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let clears = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let sink = RecordingSink {
+            applied: applied.clone(),
+            clears: clears.clone(),
+        };
+        (Box::new(sink), applied, clears)
+    }
+
+    #[test]
+    fn draw_capability_is_sent_only_when_a_sink_is_attached() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+
+        fn capabilities_for(attach: bool) -> Value {
+            let (transport, mut brain) = crate::transport::mem_pair();
+            let brain_side = std::thread::spawn(move || {
+                let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(5)) else {
+                    panic!("no session.create");
+                };
+                let create: Value = serde_json::from_str(&create).unwrap();
+                let body = json!({"session": "s_1", "brain": "test"});
+                brain
+                    .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &body))
+                    .unwrap();
+                create["data"]["capabilities"].clone()
+            });
+            let (backends, _) = crate::fakes::backends(None);
+            let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), transport, backends);
+            if attach {
+                let (sink, _, _) = recording_sink();
+                c.set_draw_sink(sink);
+            }
+            c.start(Duration::from_secs(5)).unwrap();
+            brain_side.join().unwrap()
+        }
+
+        assert_eq!(capabilities_for(false), json!(["ax.query"]));
+        assert_eq!(capabilities_for(true), json!(["ax.query", "draw"]));
+    }
+
+    #[test]
+    fn draw_lines_route_to_the_sink_ack_as_overlay_and_never_post_input() {
+        use crate::protocol::{encode, ev};
+
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let (backends, h) = crate::fakes::backends(None);
+        let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), transport, backends);
+        let (sink, applied, clears) = recording_sink();
+        c.set_draw_sink(sink);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+
+        let cmds = json!({"cmds": [
+            {"cmd_id": "c_1", "line": "box 10 20 30 40", "mode": "guide"},
+            {"cmd_id": "c_2", "line": "circle 100 100 20 \"hi\"", "mode": "guide"},
+            {"cmd_id": "c_3", "line": "clear", "mode": "guide"},
+        ]});
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 2, &cmds))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(applied.borrow().len(), 2, "{:?}", applied.borrow());
+        assert_eq!(clears.get(), 1);
+        assert!(h.posted.borrow().is_empty(), "drawing never posts input");
+        let results: Vec<_> = c.results.iter().filter(|r| r.cmd_id.starts_with("c_")).collect();
+        assert_eq!(results.len(), 3, "{:?}", c.results);
+        for r in results {
+            assert!(r.ok, "{:?}", r.error);
+            assert_eq!(
+                r.observed.as_ref().and_then(|o| o.get("via")).and_then(Value::as_str),
+                Some("overlay")
+            );
+        }
+
+        // A single Esc clears the sink and does not stop the session.
+        let esc = UserEvent {
+            kind: safety::UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t: 0.0,
+        };
+        let d = c.on_user_event(esc).unwrap();
+        assert_eq!(d, Decision::Ignore);
+        assert_eq!(clears.get(), 2);
+        assert!(!c.stopped());
+    }
+
+    #[test]
+    fn overlay_say_and_pointer_lines_are_logged_for_live_overlay() {
+        use crate::lines::parse;
+        use crate::plan::plan;
+
+        assert_eq!(
+            overlay_say_line("  hello\nworld\r\n "),
+            Some("OVERLAY_SAY hello world".into())
+        );
+        assert_eq!(overlay_say_line("  \r\n  "), None);
+
+        let m = Mapping {
+            region: [100.0, 200.0, 1000.0, 500.0],
+            frame: [1000, 500],
+        };
+        let planned = |l: &str| {
+            let line = parse(l).unwrap();
+            let events = plan(&line, &m).unwrap();
+            (line, events)
+        };
+
+        let (line, events) = planned("move 50 60");
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 151 261".into()));
+        let (line, events) = planned("click 50 60");
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_CLICK 151 261".into()));
+        let (line, events) = planned("double 50 60");
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_CLICK 151 261".into()));
+        let (line, events) = planned("scroll 50 60 0 120");
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 151 261".into()));
+        let (line, events) = planned("drag 10 20 80 90");
+        assert_eq!(overlay_pointer_line(&line, &events), Some("OVERLAY_POINTER 181 291".into()));
+        let (line, events) = planned(r#"type "hi""#);
+        assert_eq!(overlay_pointer_line(&line, &events), None);
+
+        // BrainEvent::Say pushes self.said without polluting self.log.
+        let (mut c, mut b) = client(None);
+        created(&mut b);
+        c.start(Duration::from_secs(5)).unwrap();
+        b.send_text(encode(ev::SAY, Some("s_1"), 0.0, 2, &json!({ "text": "line1\nline2" })))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(c.said, vec!["line1\nline2"]);
+        assert!(c.log.is_empty(), "{:?}", c.log);
+    }
+
+    #[test]
+    fn confirm_requests_are_auto_approved_only_when_auto_approve_is_on() {
+        for (auto_approve, expected) in [(false, false), (true, true)] {
+            let (transport, mut brain) = crate::transport::mem_pair();
+            let (backends, _) = crate::fakes::backends(None);
+            let mut cfg = ClientConfig::new("freefall-test/0.1");
+            assert!(!cfg.auto_approve, "auto-approve is off by default");
+            cfg.auto_approve = auto_approve;
+            let mut c = Client::new(cfg, transport, backends);
+            created(&mut brain);
+            c.start(Duration::from_secs(5)).unwrap();
+            let Some(Incoming::Text(create)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+                panic!("no session.create");
+            };
+            let create: Value = serde_json::from_str(&create).unwrap();
+            assert_eq!(create["type"], ev::SESSION_CREATE);
+
+            let request = json!({
+                "confirm_id": "k_1",
+                "cmd_id": "c_1",
+                "summary": "press return",
+                "countdown_s": 5.0,
+            });
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &request))
+                .unwrap();
+            let event = c.pump(Duration::from_secs(1)).unwrap();
+            assert!(matches!(event, Some(BrainEvent::ConfirmRequest(_))));
+
+            let Some(Incoming::Text(reply)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+                panic!("no confirm.reply");
+            };
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["type"], ev::CONFIRM_REPLY);
+            assert_eq!(reply["data"]["confirm_id"], "k_1");
+            assert_eq!(reply["data"]["approved"], expected);
+            assert_eq!(
+                c.log.iter().any(|l| l.starts_with("auto-approved: ")),
+                auto_approve,
+                "{:?}",
+                c.log
+            );
+        }
     }
 }

@@ -17,6 +17,14 @@ path = "src/main.rs"
 name = "freefall-fixture"
 path = "src/bin/fixture.rs"
 
+[[bin]]
+name = "freefall-overlay-demo"
+path = "src/bin/overlay_demo.rs"
+
+[[bin]]
+name = "freefall-overlay-live"
+path = "src/bin/overlay_live.rs"
+
 [dependencies]
 freefall-client-core.workspace = true
 

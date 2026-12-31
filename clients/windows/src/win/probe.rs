@@ -2,7 +2,9 @@
 //! window list (EnumWindows, visible, not cloaked). The decisions are in
 //! [`crate::winlist`]; this only reads the raw values.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
@@ -101,14 +103,36 @@ unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+/// Short-lived per-thread cache for `raw_windows()`: a single `capture_once`
+/// cycle queries the window list up to 5 times within a few milliseconds
+/// (capture plan, password managers before/after grab, WGC grab, UIA tree).
+const RAW_WINDOWS_CACHE_TTL: Duration = Duration::from_millis(30);
+
+thread_local! {
+    static RAW_WINDOWS_CACHE: RefCell<Option<(Instant, Vec<RawWindow>)>> = const { RefCell::new(None) };
+}
+
 /// Every top-level window, topmost first.
 pub fn raw_windows() -> Vec<RawWindow> {
+    let now = Instant::now();
+    if let Some(cached) = RAW_WINDOWS_CACHE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < RAW_WINDOWS_CACHE_TTL)
+            .map(|(_, list)| list.clone())
+    }) {
+        return cached;
+    }
     let mut hwnds: Vec<HWND> = Vec::new();
     // SAFETY: the callback only pushes into `hwnds`, which outlives the call.
     if unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }.is_err() {
         return Vec::new();
     }
-    hwnds.into_iter().map(raw_window).collect()
+    let list: Vec<RawWindow> = hwnds.into_iter().map(raw_window).collect();
+    RAW_WINDOWS_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((now, list.clone()));
+    });
+    list
 }
 
 pub fn class_name(h: HWND) -> String {
@@ -167,6 +191,17 @@ fn frame_host(pid: u32, class: &str) -> bool {
 fn raw_window(h: HWND) -> RawWindow {
     // SAFETY: read-only queries on a window handle; a stale handle fails harmlessly.
     unsafe {
+        // Fast-path: ~85% of EnumWindows HWNDs are invisible. Checking visibility
+        // first avoids two DWM IPC calls, class/exstyle/affinity queries, and
+        // Store-frame child enumeration on every hidden window.
+        if !IsWindowVisible(h).as_bool() {
+            return RawWindow {
+                hwnd: h.0 as isize,
+                pid: pid_of(h),
+                visible: false,
+                ..Default::default()
+            };
+        }
         let mut cloaked = 0u32;
         let cloaked =
             DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0;
@@ -190,7 +225,7 @@ fn raw_window(h: HWND) -> RawWindow {
             hosted: hosted(h, &class),
             frame_host: frame_host(pid, &class),
             class,
-            visible: IsWindowVisible(h).as_bool(),
+            visible: true,
             cloaked,
             iconic: IsIconic(h).as_bool(),
             tool: ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0,
@@ -207,7 +242,8 @@ fn raw_window(h: HWND) -> RawWindow {
 
 /// Visible top-level windows with their app instance, topmost first.
 pub fn windows() -> Vec<(isize, WindowInfo)> {
-    winlist::window_infos(&raw_windows(), &start_time)
+    let start = memo_start_time();
+    winlist::window_infos(&raw_windows(), &start)
 }
 
 /// On-screen password manager windows, `[x, y, w, h]` (winlist::password_manager_rects).

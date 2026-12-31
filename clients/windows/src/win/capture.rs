@@ -58,6 +58,9 @@ struct D3d {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    /// Reused staging texture `(width, height, format, texture)` so consecutive
+    /// frames of the same window avoid allocating a new GPU resource every read.
+    staging: Mutex<Option<(u32, u32, u32, ID3D11Texture2D)>>,
 }
 
 impl D3d {
@@ -92,24 +95,41 @@ impl D3d {
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .and_then(|i| i.cast())
             .map_err(err("WinRT device"))?;
-        Ok(D3d { device, context, winrt })
+        Ok(D3d {
+            device,
+            context,
+            winrt,
+            staging: Mutex::new(None),
+        })
     }
 
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: valid out pointer; the staging texture is created, copied,
-        // mapped and unmapped on this thread, and read only while mapped.
+        // SAFETY: valid out pointer; the staging texture is cached per size/format,
+        // copied, mapped and unmapped on this thread, and read only while mapped.
         unsafe {
             texture.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.MiscFlags = 0;
-            let mut staging: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(err("staging texture"))?;
-            let staging = staging.ok_or("capture: no staging texture")?;
+            let key = (desc.Width, desc.Height, desc.Format.0 as u32);
+            let staging = {
+                let mut cache = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some((w, h, fmt, ref tex)) = *cache
+                    && (w, h, fmt) == key
+                {
+                    tex.clone()
+                } else {
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.MiscFlags = 0;
+                    let mut created: Option<ID3D11Texture2D> = None;
+                    self.device
+                        .CreateTexture2D(&desc, None, Some(&mut created))
+                        .map_err(err("staging texture"))?;
+                    let tex = created.ok_or("capture: no staging texture")?;
+                    *cache = Some((key.0, key.1, key.2, tex.clone()));
+                    tex
+                }
+            };
             self.context.CopyResource(&staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -337,10 +357,16 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Longest encoded frame edge in pixels (default `frame::MAX_EDGE`).
+    max_edge: u32,
 }
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+        Self::with_max_edge(target, None)
+    }
+
+    pub fn with_max_edge(target: Option<TargetBinding>, max_edge: Option<u32>) -> Result<WinCapture, String> {
         let mut session = 0u32;
         // SAFETY: a plain out-parameter call on this process's own id.
         let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
@@ -363,6 +389,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            max_edge: max_edge.unwrap_or(frame::MAX_EDGE).clamp(160, frame::MAX_EDGE),
         })
     }
 
@@ -441,7 +468,7 @@ impl WinCapture {
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::fit(img, frame::MAX_EDGE);
+        let img = frame::fit(img, self.max_edge);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,

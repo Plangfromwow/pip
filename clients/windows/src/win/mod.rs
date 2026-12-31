@@ -3,9 +3,11 @@
 
 pub mod ax;
 pub mod capture;
+pub mod draw_bridge;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod overlay;
 pub mod probe;
 
 use freefall_client_core::backend::Backends;
@@ -170,8 +172,17 @@ pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<()> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    backends_with_max_edge(target, background, None)
+}
+
+/// [`backends`] with an optional encoded frame max-edge cap in pixels.
+pub fn backends_with_max_edge(
+    target: Option<TargetBinding>,
+    background: bool,
+    max_edge: Option<u32>,
+) -> Result<Backends, String> {
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::new(target)?),
+        capture: Box::new(capture::WinCapture::with_max_edge(target, max_edge)?),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),

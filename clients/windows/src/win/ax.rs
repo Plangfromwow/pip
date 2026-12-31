@@ -156,8 +156,8 @@ impl WinAx {
         }
     }
 
-    /// One cached element to the pure struct; its value read only when allowed.
-    fn read(&mut self, e: &CachedElement, under_password: bool) -> UiaElement {
+    /// One cached element to the pure struct; its value read only when allowed and visible.
+    fn read(&mut self, e: &CachedElement, under_password: bool, listed: bool) -> UiaElement {
         let (is_password, rect) = (uia::Cached::is_password(e), uia::Cached::rect(e));
         let e = &e.0;
         // SAFETY: cached reads on an element from this thread's UIA client.
@@ -182,7 +182,10 @@ impl WinAx {
                 ..Default::default()
             };
             self.store.push(e.clone());
-            if uia::reads_value(control_type, is_password, under_password)
+            // Skip live cross-process COM ValuePattern IPC for offscreen controls:
+            // offscreen entries are kept only for safety-gate name checks.
+            if listed
+                && uia::reads_value(control_type, is_password, under_password)
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 && let Ok(v) = p.CurrentValue()
             {
@@ -260,9 +263,9 @@ impl Accessibility for WinAx {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
-            let mut read = |e: &CachedElement, under_password| self.read(e, under_password);
+            let mut read = |e: &CachedElement, under_password, listed| self.read(e, under_password, listed);
             let root = CachedElement(root, focus);
-            if let Some(mut e) = uia::read_subtree(&root, false, 0, None, &mut budget, &mut read) {
+            if let Some(mut e) = uia::read_subtree_with_visibility(&root, false, 0, None, &mut budget, &mut read) {
                 map_rects(&mut e, region, frame);
                 self.last.push(e);
             }

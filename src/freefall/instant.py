@@ -1,6 +1,8 @@
 """Instant commands: a small English grammar matched before any model call.
 
     open <app or folder>       -> open "<name>"
+    open <url> | go to <url> | navigate to <url>
+                               -> open "<https link>"
     open <pane> settings       -> open "<pane> Settings" (macOS)
     search <site> for <query>  -> open a fixed search URL
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
@@ -9,6 +11,7 @@
     next tab | previous tab    -> press control+tab | press control+shift+tab
     zoom in | zoom out         -> press cmd+= | press cmd+-   (ctrl on Windows and Linux)
     find | open the find bar | go back | go forward | reload | new tab | undo
+    reopen tab | address bar | scroll to top | scroll to bottom | reset zoom
     (and Spanish: buscar en esta página, atrás, adelante, recargar, nueva pestaña, deshacer)
                                -> press cmd+f | cmd+[ | cmd+] | cmd+r | cmd+t | cmd+z
                                   (ctrl+f, alt+left, alt+right, ctrl+r, ctrl+t, ctrl+z off macOS)
@@ -146,6 +149,11 @@ _SHORTCUT_PHRASES = {
         r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
     ),
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "reopen_tab": r"reopen\s+(?:closed\s+|last\s+)?tab|undo\s+close\s+tab",
+    "address_bar": r"(?:(?:focus|select)\s+)?(?:address|url|location)\s+bar",
+    "top_of_page": r"scroll\s+to\s+(?:the\s+)?top|go\s+to\s+(?:the\s+)?top|top\s+of\s+(?:the\s+)?page",
+    "bottom_of_page": r"scroll\s+to\s+(?:the\s+)?bottom|go\s+to\s+(?:the\s+)?bottom|bottom\s+of\s+(?:the\s+)?page",
+    "zoom_reset": r"reset\s+zoom|actual\s+size",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$")
@@ -154,7 +162,20 @@ _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SH
 # in Mail, cmd+f finds in the source, not on a page. They run locally only
 # when the app input goes to is a known browser; anywhere else (or when the
 # brain does not know the app) the phrase goes to the model. Undo is global.
-BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
+BROWSER_ONLY = frozenset(
+    {
+        "find",
+        "back",
+        "forward",
+        "reload",
+        "new_tab",
+        "reopen_tab",
+        "address_bar",
+        "top_of_page",
+        "bottom_of_page",
+        "zoom_reset",
+    }
+)
 # Browser app names as the clients report them (macOS localizedName, the
 # Windows and Linux target's name), lowercased, without ".exe".
 _BROWSER_NAMES = frozenset(
@@ -207,7 +228,20 @@ def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
         return ("cmd", "[") if mac else ("alt", "left")
     if name == "forward":
         return ("cmd", "]") if mac else ("alt", "right")
-    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
+    if name == "reopen_tab":
+        return ("cmd", "shift", "t") if mac else ("control", "shift", "t")
+    if name == "top_of_page":
+        return ("cmd", "up") if mac else ("control", "home")
+    if name == "bottom_of_page":
+        return ("cmd", "down") if mac else ("control", "end")
+    key = {
+        "find": "f",
+        "reload": "r",
+        "new_tab": "t",
+        "address_bar": "l",
+        "zoom_reset": "0",
+        "undo": "z",
+    }[name]
     return ("cmd" if mac else "control", key)
 
 
@@ -250,6 +284,31 @@ def _quoted(s: str) -> str | None:
     if len(s) >= 2 and s[0] == "“" and s[-1] == "”":
         return s[1:-1]
     return None
+
+
+def _link_in(rest: str) -> str | None:
+    """The link in `open <rest>`, `go to <rest>` or `navigate to <rest>`, or None.
+
+    A quoted address or a bare name without whitespace becomes a link (https
+    when it is a bare host with a real TLD). A dictated sentence ends in a
+    full stop: retry an unquoted bare name without one trailing period, and
+    keep the result only when it is an https link to a host with a real TLD.
+    Quoted addresses and anything with a path, query or fragment keep the
+    period, which may belong to the address."""
+    quoted = _quoted(rest)
+    if quoted is None and any(c.isspace() for c in rest):
+        return None
+    link = instant_link(quoted or rest)
+    if (
+        quoted is None
+        and rest.endswith(".")
+        and not any(c in rest for c in "/#?")
+        and (link is None or not link.startswith("https://"))
+    ):
+        retry = instant_link(rest[:-1])
+        if retry is not None and retry.startswith("https://"):
+            link = retry
+    return link
 
 
 def _open_target(rest: str) -> tuple[str, bool, bool] | None:
@@ -325,8 +384,8 @@ def match(
     session; "again" and "a little more" match only within 15 s of it.
     `platform` (session.create; None: the brain's own OS): zoom uses ctrl off macOS.
     `app` is the app input goes to (the target app, else the frontmost app
-    the client reports; None: unknown). Find, back, forward, reload and new
-    tab match only when it is a known browser (BROWSER_ONLY).
+    the client reports; None: unknown). Browser shortcuts match only when it
+    is a known browser (BROWSER_ONLY).
     `home` is the user's home folder on a Mac (None: not known): "open my
     Projects folder" then opens ~/Projects when that folder exists.
     """
@@ -354,29 +413,12 @@ def match(
             return Intent("open", text=url, direct=True)
         return None
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
-        rest = match_open[1]
-        quoted = _quoted(rest)
-        if quoted is not None or not any(c.isspace() for c in rest):
-            link = instant_link(quoted or rest)
-            # A dictated sentence ends in a full stop: "Open Amazon.com."
-            # Retry an unquoted bare name without one trailing period, and
-            # keep the result only when it is an https link to a host with a
-            # real TLD. Quoted addresses and anything with a path, query or
-            # fragment keep the period, which may belong to the address.
-            # App names win: "Notes." and "Safari.app." are no host, so they
-            # stay app names below. The retry runs before accepting a
-            # scheme-like reading ("example.org:8443." reads as a scheme).
-            if (
-                quoted is None
-                and rest.endswith(".")
-                and not any(c in rest for c in "/#?")
-                and (link is None or not link.startswith("https://"))
-            ):
-                retry = instant_link(rest[:-1])
-                if retry is not None and retry.startswith("https://"):
-                    link = retry
-            if link:
-                return Intent("open", text=link)
+        # App names win: "Notes." and "Safari.app." are no host, so they stay
+        # app names below.
+        if link := _link_in(match_open[1]):
+            return Intent("open", text=link)
+    if (nav := re.fullmatch(r"(?:go|navigate)\s+to\s+(.+)", request, re.I)) and (link := _link_in(nav[1])):
+        return Intent("open", text=link)
     s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None

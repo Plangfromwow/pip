@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "freefall-windows-voice"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone prototype for Freefall Windows wake/sleep voice state machine and energy VAD"
+
+[lib]
+name = "freefall_windows_voice"
+path = "src/lib.rs"
+
+[[bin]]
+name = "freefall-windows-voice"
+path = "src/main.rs"

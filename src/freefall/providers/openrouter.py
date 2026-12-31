@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from typing import AsyncIterator, Sequence
 
+from ..commands import NORM1000
 from .anthropic import EPHEMERAL_CACHE, MAX_CACHE_BREAKPOINTS
 from .base import Frame, Message, ProviderError, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
@@ -69,6 +70,15 @@ class OpenRouterProvider(OpenAICompatibleProvider):
     vendor = "openrouter"
     # Set after OpenRouter said reasoning cannot be disabled for this model.
     reasoning_required = False
+
+    def __init__(self, model: str, api_key: str | None, base_url: str):
+        super().__init__(model, api_key, base_url)
+        # Matches DeepSeekProvider: deepseek-flash often misses vertically on
+        # raw pixel coordinates, so use the 0-1000 grid instead.
+        normalized = model.lower().lstrip("~")
+        leaf = normalized.rsplit("/", 1)[-1]
+        if normalized.startswith("deepseek/") and "flash" in leaf:
+            self.coordinate_space = NORM1000
 
     def headers(self) -> dict[str, str]:
         if not self._key:
