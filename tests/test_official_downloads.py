@@ -11,10 +11,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-# Dev tree: the public README and site sources; the public tree serves them as
-# README.md and docs/ with {{REPO_URL}} filled in.
+# Pip keeps the upstream installer instructions in FREEFALL.md.
 PUBLIC = ROOT / "scripts" / "public"
-README = PUBLIC / "README.md" if PUBLIC.is_dir() else ROOT / "README.md"
+README = PUBLIC / "README.md" if PUBLIC.is_dir() else ROOT / "FREEFALL.md"
 SITE_DIR = PUBLIC / "site" if PUBLIC.is_dir() else ROOT / "docs"
 SITE = SITE_DIR / "index.html"
 LLMS = SITE_DIR / "llms.txt"
@@ -23,6 +22,14 @@ RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 REPO_URL = r"(?:\{\{REPO_URL\}\}|https://github\.com/[\w.-]+/[\w.-]+)"
 REPO_SLUG = r"(?:\{\{REPO_SLUG\}\}|[\w.-]+/[\w.-]+)"
 INSTALLERS = ["Freefall-macOS.dmg", "Freefall-linux-x86_64.AppImage", "Freefall-windows-x64.msi"]
+
+
+def test_pip_readme_links_to_freefall_guide_instead_of_distributing_installers():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "[Freefall guide](FREEFALL.md)" in text
+    assert "https://github.com/walidboulanouar/freefall" in text
+    assert not any(installer in text for installer in INSTALLERS)
+    assert "/install.sh" not in text
 
 
 def install_note(page: Path) -> str:

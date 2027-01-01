@@ -16,6 +16,17 @@ pub struct Frame {
     pub owner: Option<TargetBinding>,
 }
 
+/// Result of opening a URL or switching to/launching an app window in full-screen Drive mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOutcome {
+    /// `"app"` or `"url"` (protocol `observed.open`).
+    pub kind: &'static str,
+    /// Human-readable window title or app name (protocol `observed.opened_app`).
+    pub opened_app: String,
+    /// 1-based display ID where the window sits (so the client switches capture there if needed).
+    pub display: Option<u32>,
+}
+
 pub trait Capture {
     /// Re-read the display layout before bounds are used for a frame
     /// (#748). Default: no-op for backends that already read live
@@ -31,6 +42,17 @@ pub trait Capture {
     }
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
+    /// Find the display (`DisplayInfo.id`) holding a visible top-level window
+    /// matching `query` (case-insensitive substring of title or executable name).
+    /// Returns `(display_id, description)` when found.
+    fn find_window_display(&self, _query: &str) -> Option<(u32, String)> {
+        None
+    }
+    /// Open an `http://`/`https://` URL in the default browser or bring an open
+    /// window / known app to the foreground (full-screen Drive mode only).
+    fn open_target(&mut self, _name: &str) -> Result<OpenOutcome, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
     /// On-screen windows of password managers (`privacy::is_password_manager`),

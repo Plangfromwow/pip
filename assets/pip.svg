@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1120" height="248" viewBox="0 0 1120 248" role="img" aria-labelledby="title desc">
+  <title id="title">Pip</title>
+  <desc id="desc">A smiling violet cursor beside the Pip wordmark, between two ripples of sound.</desc>
+  <defs>
+    <radialGradient id="night" r="74%">
+      <stop stop-color="#36205f"/>
+      <stop offset="1" stop-color="#130e24"/>
+    </radialGradient>
+    <linearGradient id="drop" x1=".12" y1="0" x2=".84" y2="1">
+      <stop stop-color="#e8d5ff"/>
+      <stop offset=".38" stop-color="#b18bff"/>
+      <stop offset=".78" stop-color="#8752f7"/>
+      <stop offset="1" stop-color="#6327cc"/>
+    </linearGradient>
+    <linearGradient id="pulse">
+      <stop stop-color="#7c3aed" stop-opacity=".3"/>
+      <stop offset=".56" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#a78bfa" stop-opacity="0"/>
+    </linearGradient>
+    <path id="spark" d="M0 -13Q1 -1 11 0Q1 1 0 13Q-1 1 -11 0Q-1 -1 0 -13"/>
+    <g id="wave" fill="none" stroke="url(#pulse)" stroke-width="2">
+      <path d="M0 122C58 122 78 192 122 139S178 24 216 99S257 146 342 124"/>
+      <path opacity=".6" d="M0 122C58 122 78 170 122 135S178 55 216 106S257 140 342 124"/>
+      <path opacity=".4" d="M0 122C58 122 78 146 122 129S178 85 216 114S257 131 342 124"/>
+      <path opacity=".3" d="M0 122C58 122 78 88 122 114S178 185 216 142S257 117 342 124"/>
+      <path opacity=".5" d="M0 122C58 122 78 56 122 108S178 244 216 157S257 110 342 124"/>
+    </g>
+  </defs>
+  <rect width="1120" height="248" rx="26" fill="url(#night)"/>
+  <use xlink:href="#wave"/>
+  <use xlink:href="#wave" transform="translate(1120 248) rotate(180)"/>
+  <g fill="#c4aeff">
+    <use xlink:href="#spark" transform="translate(278 72) scale(.7)"/>
+    <use xlink:href="#spark" transform="translate(799 169) scale(.8)"/>
+    <circle cx="104" cy="53" r="3"/><circle cx="955" cy="48" r="2.5"/>
+    <circle cx="310" cy="197" r="2.5"/><circle cx="1032" cy="203" r="3"/>
+  </g>
+  <use xlink:href="#spark" transform="translate(467 51)" fill="#fcd481"/>
+  <use xlink:href="#spark" transform="translate(760 69) scale(1.16)" fill="#67edc1"/>
+  <g transform="translate(346 56)">
+    <path d="M7 13Q5 4 15 6L91 25C148 40 141 125 80 131C53 134 30 118 24 91Z"
+          fill="url(#drop)" stroke="#f6efff" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M26 23L68 34Q43 34 33 49Z" fill="#fff" opacity=".54"/>
+    <g transform="rotate(-9 76 78)" fill="#231438">
+      <rect x="53" y="61" width="11" height="22" rx="5.5"/>
+      <rect x="92" y="61" width="11" height="22" rx="5.5"/>
+      <path d="M70 88Q78 98 86 88" fill="none" stroke="#231438" stroke-width="5" stroke-linecap="round"/>
+      <g fill="#ffbadf">
+        <ellipse cx="48" cy="86" rx="7" ry="4"/>
+        <ellipse cx="108" cy="86" rx="7" ry="4"/>
+      </g>
+    </g>
+  </g>
+  <g fill="#fbf9ff" fill-rule="evenodd" transform="translate(512 67)">
+    <path d="M0 13Q0 3 11 3H46C104 3 104 83 46 83H28V110H0ZM28 27V59H44C67 59 67 27 44 27Z"/>
+    <rect x="100" y="33" width="27" height="77" rx="4"/>
+    <circle cx="113.5" cy="10" r="15" fill="#c4a5ff"/>
+    <path d="M144 34H169V43C187 22 228 30 228 72S190 121 171 103V139H144ZM170 72A16 18 0 1 0 202 72A16 18 0 1 0 170 72Z"/>
+  </g>
+</svg>

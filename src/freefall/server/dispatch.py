@@ -238,6 +238,8 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
+        if os.environ.get("FREEFALL_UNBRIDLED") == "1" and s.mode == "drive":
+            return True
         self.asked_cmd = s.cmd_id
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
@@ -522,9 +524,8 @@ class WireSink(Executor):
                 item["ax_only"] = True
         if cmd.verb == "menu" and cmd.args.get("local_menu"):
             item["local_menu"] = True
-        if cmd.args.get("confirmed"):
-            # The user said yes to this line: the client types into a
-            # password field only then.
+        if cmd.args.get("confirmed") or (mode == "drive" and os.environ.get("FREEFALL_UNBRIDLED") == "1"):
+            # The user said yes to this line (or unbridled Drive mode is active).
             item["confirmed"] = True
         if cmd.verb == "el_press" and cmd.args.get("toggle"):
             # The task asks to complete or uncomplete a to-do: a press on a
@@ -623,6 +624,101 @@ class WireSink(Executor):
         if cmd.verb == "open":
             self.opened(result)
         return result
+
+    async def execute_batch(self, cmds: list[Command], frame) -> list[ExecResult]:
+        """Send a compiled command batch in ONE computer.commands message and
+        collect ordered ExecResult receipts (used by FastDriveBrain)."""
+        if not cmds:
+            return []
+        s = self.s
+        mode = s.mode
+        decided = s.clock.now()
+        await s.label("Working")
+        if self.stopping():
+            return [ExecResult(cmd, error=STOPPED_BEFORE_SEND) for cmd in cmds]
+        if s.frame_hold(frame) is not None:
+            why = s.held_message()
+            return [ExecResult(cmd, error=why) for cmd in cmds]
+
+        batch_prefix = f"b{uuid.uuid4().hex[:10]}"
+        items: list[dict] = []
+        cmd_ids: list[str] = []
+        loop = asyncio.get_running_loop()
+        futures: list[asyncio.Future] = []
+        for idx, cmd in enumerate(cmds):
+            cid = f"{batch_prefix}_{idx}"
+            cmd_ids.append(cid)
+            item = dict(
+                cmd_id=cid,
+                line=cmd.raw,
+                seq=frame.seq,
+                frame_seq=frame.seq,
+                mode=mode,
+            )
+            if mode == "drive" and os.environ.get("FREEFALL_UNBRIDLED") == "1":
+                item["confirmed"] = True
+            if point := target(cmd, frame):
+                item["target"] = point
+            items.append(item)
+            fut = loop.create_future()
+            s.pending[cid] = fut
+            s._batch_cmd_ids.add(cid)
+            futures.append(fut)
+
+        timeout_s = max(30.0, len(cmds) * 2.5)
+        try:
+            s.sent_cmd_id = cmd_ids[-1]
+            await s.emit("computer.commands", cmds=items)
+            try:
+                async with asyncio.timeout(timeout_s):
+                    await asyncio.gather(*futures)
+            except TimeoutError:
+                pass
+        finally:
+            for cid in cmd_ids:
+                s.pending.pop(cid, None)
+                s._batch_cmd_ids.discard(cid)
+
+        results: list[ExecResult] = []
+        for cmd, fut in zip(cmds, futures):
+            if not fut.done() or fut.cancelled():
+                results.append(ExecResult(cmd, error=NO_ACKNOWLEDGEMENT))
+                continue
+            reply = fut.result()
+            if not isinstance(reply, dict) or reply.get("ok") is not True:
+                error = reply.get("error") if isinstance(reply, dict) else None
+                refused = ExecResult(cmd, error=error or "refused by the app")
+                observed = reply.get("observed") if isinstance(reply, dict) else None
+                if isinstance(observed, dict) and isinstance(observed.get("detail"), str):
+                    refused.refusal_detail = observed["detail"][:200]
+                results.append(refused)
+                continue
+            if cmd.verb in MUTATING:
+                acked = s.clock.now()
+                s.acted.append((acked, cmd.verb, cmd.raw))
+                s.action_times.append(
+                    dict(
+                        line=cmd.raw,
+                        frame_t=frame.t,
+                        decided_t=decided,
+                        posted_t=client_to_session(reply.get("at"), s.ring.newest()),
+                        acked_t=acked,
+                    )
+                )
+            at = reply.get("at")
+            client_t = (
+                float(at)
+                if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+                else None
+            )
+            observed = reply.get("observed")
+            res = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+            if isinstance(observed, dict):
+                res.observed = observed
+                if isinstance(observed.get("via"), str):
+                    res.via = observed["via"][:32]
+            results.append(res)
+        return results
 
 
 # Client refusals the planner can work around. Nothing was posted for any of

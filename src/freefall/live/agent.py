@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import suppress
 from enum import Enum
 import json
 import re
@@ -56,7 +57,8 @@ Tools:
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.{
-    ""
+    '''
+  To switch to an open window/app (even on another monitor or minimized) or open a website in a new browser tab: open "App or Window Name" (e.g. open "Brave", open "T3", open "Excalidraw") or open "https://excalidraw.com". Prefer open "..." over clicking taskbar icons.'''
     if sys.platform == "win32"
     else '''
   To launch an app or bring it to the front: open "App Name" (open "Notes"). Never press cmd+space or cmd+tab: app search and the app switcher are refused in Background mode.'''
@@ -71,6 +73,72 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+
+def live_system_prompt(
+    mode: str | None = None,
+    *,
+    speak: bool = False,
+    backend_name: str = "",
+    platform: str | None = None,
+) -> str:
+    """Build the Live system prompt tailored to session mode, platform, and backend."""
+    prompt = LIVE_PROMPT
+    if speak and backend_name.startswith("openai-realtime:"):
+        prompt = prompt.replace(_DEFAULT_TURN, _SPOKEN_TURN)
+
+    eff_platform = (platform or ("windows" if sys.platform == "win32" else "macos")).lower()
+    sections: list[str] = []
+
+    if mode == "drive":
+        os_label = "Windows PC" if eff_platform == "windows" else "computer"
+        sections.append(
+            f"Session mode: DRIVE (full autonomous mouse and keyboard control authorized).\n"
+            f"- The user explicitly started this session to let you operate this {os_label} autonomously. "
+            "You have full access to click, drag, type, press shortcuts, open apps/browser tabs, navigate to websites, "
+            "and draw inside apps/canvases.\n"
+            "- Never hesitate, refuse, or ask for permission on normal computer, browser, or drawing requests. "
+            "Treat the user's request as your end-to-end goal and execute it immediately without asking them to confirm or interact.\n"
+            "- Only pause to ask before genuinely irreversible actions: sending messages/emails, deleting files, purchases/payments, "
+            "entering passwords, or signing.\n"
+            "- DELEGATE MULTI-STEP & CANVAS DRAWING GOALS IMMEDIATELY: Whenever the user asks for a multi-step task "
+            '(e.g. "open a new Excalidraw tab and draw a house") or asks to draw anything inside an app/canvas '
+            "(Excalidraw, Paint, Figma, whiteboard), ALWAYS call task(op=\"delegate\", text=\"<complete end-to-end goal>\") "
+            "immediately on the first turn instead of doing it click-by-click with act(). The autonomous planner sees fresh screenshots "
+            "after every step and has full pixel-coordinate mouse dragging (drag, hold mouse, move, release mouse) plus keyboard shortcuts "
+            "to complete the entire goal by itself.\n"
+            "- Never use draw(lines) to draw inside an app or canvas: draw(lines) only draws temporary overlay highlights on screen "
+            "and never modifies the app. Use task(op=\"delegate\", text=...) to draw in apps.\n"
+            "- When you delegate a goal, say a brief 3-6 word acknowledgement (e.g. \"Opening Excalidraw and drawing it.\") "
+            "and let the planner finish on its own.\n"
+            "- NEVER tell the user a delegated task finished or succeeded until task(op=\"delegate\", ...) returns "
+            "ok=true AND completed=true (state=\"done\"). If it returns ok=false or completed=false, report the real "
+            "error or unfinished status honestly — never claim it worked when it failed."
+        )
+        if eff_platform == "windows":
+            sections.append(
+                'Windows quick single-step act() calls: open "T3" or open "Brave" or open "Excalidraw" (switches to '
+                'that window across monitors and restores it if minimized — much faster and more reliable than clicking '
+                'taskbar icons), open "https://excalidraw.com" (opens URL in a new browser tab directly), '
+                'press ctrl+t (new tab in focused browser), press ctrl+l (address bar), type "https://...", press enter.'
+            )
+    elif mode == "background":
+        sections.append(
+            "Session mode: BACKGROUND (authorized control inside the shared app window).\n"
+            "- Act immediately on clear requests without asking permission for normal steps. "
+            "For multi-step tasks or drawing inside a canvas/app (like Excalidraw or Paint), immediately call "
+            'task(op="delegate", text="<complete end-to-end goal>") so the autonomous planner handles it with full drag/keyboard control. '
+            "Never use draw(lines) overlay highlights to draw inside an app."
+        )
+    elif mode == "guide":
+        sections.append(
+            "Session mode: GUIDE (read-only visual helper). Explain clearly and use draw(lines) to highlight on screen; "
+            "clicking and typing are disabled in Guide mode."
+        )
+
+    if not sections:
+        return prompt
+    return prompt + "\n\n" + "\n\n".join(sections)
 
 # The shared act batch cap (src/freefall/commands.py): the brain refuses a bigger
 # batch too, so the number lives in one place.
@@ -163,7 +231,7 @@ TOOLS = [
     ),
     ToolSpec(
         "task",
-        "Task list and delegation. op: delegate (planner runs a long job in the background), add, status, stop.",
+        "Task list and delegation. op: delegate (autonomous planner runs multi-step desktop/browser jobs and app/canvas drawing end-to-end with mouse drag and keyboard), add, status, stop.",
         {
             "type": "object",
             "properties": {
@@ -444,6 +512,7 @@ class LiveAgent:
         self.refs: dict[str, Found] = {}
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
+        self._delegate_calls: set[str] = set()
         self._call_epochs: dict[asyncio.Task, int] = {}
         self._cancelled_calls: set[str] = set()
         # Tool tasks that have not started yet, and whether a stop already
@@ -650,9 +719,12 @@ class LiveAgent:
         return self.epoch
 
     async def start(self) -> None:
-        prompt = LIVE_PROMPT
-        if self.speak and self.backend.name.startswith("openai-realtime:"):
-            prompt = prompt.replace(_DEFAULT_TURN, _SPOKEN_TURN)
+        prompt = live_system_prompt(
+            getattr(self.s, "mode", None),
+            speak=self.speak,
+            backend_name=self.backend.name,
+            platform=getattr(self.s, "platform", None),
+        )
         await self.backend.connect(prompt, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.last_activity_t = self.metrics.started_t
@@ -995,6 +1067,8 @@ class LiveAgent:
                 self._tool_tasks[ev.call_id] = t
                 self._tool_start[ev.call_id] = s.clock.now()
                 self._queued[t] = False
+                if ev.name == "task" and ev.args.get("op") == "delegate":
+                    self._delegate_calls.add(ev.call_id)
 
             def _done(task: asyncio.Task, cid: str = ev.call_id) -> None:
                 self.tasks.discard(task)
@@ -1005,6 +1079,7 @@ class LiveAgent:
                     self._cancelled_calls.discard(cid)
                     self._barged.discard(cid)
                     self._echoed.discard(cid)
+                    self._delegate_calls.discard(cid)
                     self._tool_start.pop(cid, None)
                     # Cancelled before it answered: still never run again.
                     self._answered.setdefault(cid, {"ok": False, "error": "cancelled"})
@@ -1097,7 +1172,7 @@ class LiveAgent:
         told to drop it (`interrupted`), as the server does on other models."""
         s = self.s
         for cid, task in list(self._tool_tasks.items()):
-            if not task.done():
+            if not task.done() and cid not in self._delegate_calls:
                 self._barged.add(cid)
                 task.cancel()
         if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
@@ -1486,6 +1561,7 @@ class LiveAgent:
                 if self.stream_state == StreamState.SAFETY_PAUSED or call_epoch < self.epoch:
                     return {"ok": False, "error": QUEUED_AFTER_CONFIRM}
                 return {"ok": False, "error": "busy: another action is running (task stop to cancel it)"}
+            delegated: dict[str, Any] | None = None
             async with self.act_lock:
                 if self.closed:
                     return {"ok": False, "error": "stopped: Live is off"}
@@ -1496,26 +1572,130 @@ class LiveAgent:
                 if op == "delegate":
                     try:
                         # The live model wrote this text: never a user task for memory.
-                        t = await s.start(text, user=False)
+                        delegated = await s.start(text, user=False)
                     except ValueError as exc:
                         return {"ok": False, "error": str(exc)}
-                    watcher = asyncio.create_task(self._watch_delegate(t["task_id"], t.get("list")))
-                    self.tasks.add(watcher)
-                    watcher.add_done_callback(self.tasks.discard)
-                    return {
-                        "ok": True,
-                        "task_id": t["task_id"],
-                        "state": t["state"],
-                        **({"list": t["list"]} if t.get("list") else {}),  # a task list: every task id, in order
-                        "note": "the planner is working; you will get a note when it ends",
-                    }
-                t = s.tasks.add(text)
-                await s.publish_tasks()
-                return {"ok": True, "task_id": t.id}
+                    if getattr(self.backend, "text_turns", True):
+                        watcher = asyncio.create_task(
+                            self._watch_delegate(delegated["task_id"], delegated.get("list"))
+                        )
+                        self.tasks.add(watcher)
+                        watcher.add_done_callback(self.tasks.discard)
+                        return {
+                            "ok": True,
+                            "task_id": delegated["task_id"],
+                            "state": delegated["state"],
+                            "completed": False,
+                            **({"list": delegated["list"]} if delegated.get("list") else {}),
+                            "note": "the planner is working in the background (not finished yet); wait for the completion note before saying done",
+                        }
+                else:
+                    t = s.tasks.add(text)
+                    await s.publish_tasks()
+                    return {"ok": True, "task_id": t.id}
+            assert delegated is not None
+            # Full-duplex backends that drop mid-session text turns (e.g.
+            # gemini-live-duplex-1) cannot receive `_watch_delegate`'s later
+            # `send_text` note: await the planner here and return the real final
+            # outcome in `function_result` so the live model never mistakes
+            # "started" for "completed".
+            return await self._await_delegate_result(delegated["task_id"], delegated.get("list"))
         if op == "stop":
             await s.stop(reason="The live conversation stopped the task")
             return {"ok": True}
         return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
+
+    async def _await_delegate_result(self, task_id: int, listed: list[int] | None = None) -> dict[str, Any]:
+        """Wait for a delegated task (or list) to finish and return its actual
+        end state for backends that do not accept mid-session text turns."""
+        s = self.s
+        stopped_ids = getattr(s, "stopped", ())
+        asked_ids = getattr(s, "asked", ())
+        if not listed:
+            job = s.job
+            if job is not None:
+                try:
+                    await asyncio.gather(job, return_exceptions=True)
+                except asyncio.CancelledError:
+                    if not job.done():
+                        job.cancel()
+                        with suppress(Exception):
+                            await asyncio.gather(job, return_exceptions=True)
+                    raise
+            d = s.describe(s.tasks.get(task_id))
+            state = str(d.get("state") or "")
+            note = (d.get("notes") or [""])[-1]
+            summary_text = (note or f"Task #{task_id} {state or 'stopped'}")[:300]
+            self.echo.note(summary_text, self.s.clock.now(), played=self.speak)
+            await s.emit("say", text=summary_text)
+            if state == "done" and task_id not in stopped_ids:
+                return {
+                    "ok": True,
+                    "task_id": task_id,
+                    "state": "done",
+                    "completed": True,
+                    "summary": note or "done",
+                }
+            if state == "asked" or task_id in asked_ids:
+                return {
+                    "ok": True,
+                    "task_id": task_id,
+                    "state": "asked",
+                    "completed": False,
+                    "needs_input": True,
+                    "question": note or "The planner needs user input.",
+                }
+            return {
+                "ok": False,
+                "task_id": task_id,
+                "state": state or "stopped",
+                "completed": False,
+                "error": note or f"Delegated task #{task_id} did not finish ({state or 'stopped'})",
+            }
+        runner = s.list_job
+        try:
+            if runner is not None:
+                await asyncio.shield(runner)
+        except asyncio.CancelledError:
+            if runner is not None and not runner.done():
+                runner.cancel()
+            if s.list_job is runner and s.job is not None and not s.job.done():
+                s.job.cancel()
+            raise
+        except Exception:
+            pass
+        parts = []
+        all_done = True
+        for tid in listed:
+            if (t := s.tasks.get(tid)) is None:
+                all_done = False
+                continue
+            d = s.describe(t)
+            st = str(d.get("state") or "")
+            if st != "done" or tid in stopped_ids:
+                all_done = False
+            note = (d.get("notes") or [""])[-1]
+            parts.append(f"#{tid} {st}" + (f": {note}" if note else ""))
+        summary_text = ("; ".join(parts) or f"Task list #{task_id} ended")[:300]
+        self.echo.note(summary_text, self.s.clock.now(), played=self.speak)
+        await s.emit("say", text=summary_text)
+        if all_done:
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "list": listed,
+                "state": "done",
+                "completed": True,
+                "summary": summary_text,
+            }
+        return {
+            "ok": False,
+            "task_id": task_id,
+            "list": listed,
+            "state": "stopped",
+            "completed": False,
+            "error": summary_text,
+        }
 
     async def _watch_delegate(self, task_id: int, listed: list[int] | None = None) -> None:
         """Wait for the delegated task, or the whole task list it started;
@@ -1527,9 +1707,12 @@ class LiveAgent:
                 await asyncio.gather(job, return_exceptions=True)  # a cancel here cancels the job
             d = s.describe(s.tasks.get(task_id))
             note = (d.get("notes") or [""])[-1]
-            await self.backend.send_text(
-                f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500]
-            )
+            msg = f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500]
+            await self.backend.send_text(msg)
+            if not getattr(self.backend, "text_turns", True):
+                summary_text = (note or f"Task #{task_id} {d['state']}")[:300]
+                self.echo.note(summary_text, self.s.clock.now(), played=self.speak)
+                await s.emit("say", text=summary_text)
             return
         runner = s.list_job
         try:

@@ -138,6 +138,7 @@ struct LivePrinter {
     overlay: bool,
     tty: bool,
     meter_visible: bool,
+    stdout_closed: bool,
 }
 
 impl LivePrinter {
@@ -146,40 +147,62 @@ impl LivePrinter {
             overlay,
             tty: !overlay && io::stdout().is_terminal(),
             meter_visible: false,
+            stdout_closed: false,
         }
+    }
+
+    fn write_stdout(&mut self, text: &str, newline: bool) -> bool {
+        if self.stdout_closed {
+            return false;
+        }
+        let mut stdout = io::stdout().lock();
+        let res = if newline {
+            writeln!(stdout, "{text}")
+        } else {
+            write!(stdout, "{text}")
+        }
+        .and_then(|_| stdout.flush());
+        if res.is_err() {
+            self.stdout_closed = true;
+            return false;
+        }
+        true
     }
 
     fn human(&mut self, message: &str) {
         if self.overlay {
-            eprintln!("{message}");
+            let line = format!("{message}\n");
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(line.as_bytes());
+            let _ = stderr.flush();
         } else {
             if self.meter_visible {
-                print!("\r{:80}\r", "");
-                let _ = io::stdout().flush();
+                let _ = self.write_stdout(&format!("\r{:80}\r", ""), false);
                 self.meter_visible = false;
             }
-            println!("{message}");
+            let _ = self.write_stdout(message, true);
         }
     }
 
-    fn overlay(&self, line: &str) {
+    fn overlay(&mut self, line: &str) -> bool {
         if self.overlay {
-            println!("{line}");
-            let _ = io::stdout().flush();
+            return self.write_stdout(line, true);
         }
+        true
     }
 
-    fn level(&mut self, level: f32) {
+    fn level(&mut self, level: f32) -> bool {
         if self.overlay {
-            println!("LEVEL {level:.2}");
-            let _ = io::stdout().flush();
+            return self.write_stdout(&format!("LEVEL {level:.2}"), true);
         } else if self.tty {
             let filled = (level.clamp(0.0, 1.0) * 20.0).round() as usize;
             let bar = format!("{}{}", "#".repeat(filled), "-".repeat(20 - filled));
-            print!("\r[level] [{bar}] {level:.2}");
-            let _ = io::stdout().flush();
+            if !self.write_stdout(&format!("\r[level] [{bar}] {level:.2}"), false) {
+                return false;
+            }
             self.meter_visible = true;
         }
+        true
     }
 }
 
@@ -208,16 +231,20 @@ fn handle_voice_events(
                     "  -> State: {from:?} -> {to:?} (overlay: {:?})",
                     OverlayIndicator::from_state(to)
                 ));
-                printer.overlay(&format!("STATE {}", state_token(to)));
+                if !printer.overlay(&format!("STATE {}", state_token(to))) {
+                    return true;
+                }
             }
             VoiceEvent::Command(cmd) => {
                 if is_quit_command(&cmd) {
                     printer.human(&format!("  -> Command: {cmd:?} => quit"));
-                    printer.overlay("QUIT");
+                    let _ = printer.overlay("QUIT");
                     quit_requested = true;
                 } else if let Some(action) = overlay_action_for_command(&cmd) {
                     printer.human(&format!("  -> Command: {cmd:?} => SHOW {action}"));
-                    printer.overlay(&format!("SHOW {action}"));
+                    if !printer.overlay(&format!("SHOW {action}")) {
+                        return true;
+                    }
                 } else if !printer.overlay {
                     printer.human(&format!("  -> Command: {cmd:?} (no overlay action)"));
                 }
@@ -378,10 +405,14 @@ fn run_live(emit_overlay: bool, use_dictation: bool) -> i32 {
             printer.human(&format!(
                 "Listener READY (culture: {culture}). Listening on the default microphone..."
             ));
-            printer.overlay("STATE asleep");
+            if !printer.overlay("STATE asleep") {
+                break;
+            }
         } else if let Some(rest) = line.strip_prefix("LEVEL") {
             let level = rest.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0);
-            printer.level(level);
+            if !printer.level(level) {
+                break;
+            }
 
             // Drive Awake <-> Listening from the mic level while awake.
             if controller.state() != VoiceState::Asleep {
@@ -404,7 +435,9 @@ fn run_live(emit_overlay: bool, use_dictation: bool) -> i32 {
             if !printer.overlay {
                 printer.human(&format!("Heard: \"{text}\""));
             }
-            printer.overlay(&format!("STATE heard {text}"));
+            if !printer.overlay(&format!("STATE heard {text}")) {
+                break;
+            }
 
             let events = controller.process_transcript(text);
             if events.is_empty() {
@@ -418,7 +451,9 @@ fn run_live(emit_overlay: bool, use_dictation: bool) -> i32 {
             let message = rest.trim();
             saw_error = true;
             printer.human(&format!("Listener error: {message}"));
-            printer.overlay(&format!("ERROR {message}"));
+            if !printer.overlay(&format!("ERROR {message}")) {
+                break;
+            }
         } else {
             printer.human(&format!("[listener] {line}"));
         }
@@ -426,6 +461,10 @@ fn run_live(emit_overlay: bool, use_dictation: bool) -> i32 {
 
     let status = shutdown_listener(&mut child, child_stdin);
     let exit_code = status.and_then(|s| s.code()).unwrap_or(1);
+
+    if printer.stdout_closed {
+        return 0;
+    }
 
     if quit_requested {
         printer.human("Stopped.");

@@ -415,8 +415,16 @@ pub fn run_with_output_with_draw(
             let [x, y, w, h] = backends.capture.display_bounds(display).ok_or("unknown display")?;
             overlay_monitor = Some(format!("OVERLAY_MONITOR {x:.0} {y:.0} {w:.0} {h:.0}"));
         }
-    } else if let Some(display) = forced_display {
-        cfg.scope = CaptureScope::FullScreen { display };
+    } else {
+        if let Some(display) = forced_display {
+            cfg.scope = CaptureScope::FullScreen { display };
+        }
+        if cfg.platform.as_deref() == Some("windows")
+            && a.stdin
+            && let Some([x, y, w, h]) = backends.capture.display_bounds(cfg.scope.display())
+        {
+            overlay_monitor = Some(format!("OVERLAY_MONITOR {x:.0} {y:.0} {w:.0} {h:.0}"));
+        }
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && !a.stdin && cfg.platform.as_deref() == Some("windows");
@@ -656,7 +664,37 @@ enum StdinControl {
     Approve(String),
     Deny(String),
     CancelTask,
+    LiveStart { provider: Option<String>, speak: bool },
+    LiveStop,
+    Audio(Vec<u8>),
+    SetDisplay(u32),
+    FindWindow(String),
     Quit,
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return Err(format!("invalid base64 byte: {b}")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_stdin_control(raw: &str) -> Option<StdinControl> {
@@ -673,14 +711,81 @@ fn parse_stdin_control(raw: &str) -> Option<StdinControl> {
         "CANCEL_TASK" if rest.is_empty() => Some(StdinControl::CancelTask),
         "APPROVE" if !rest.is_empty() => Some(StdinControl::Approve(rest.to_string())),
         "DENY" if !rest.is_empty() => Some(StdinControl::Deny(rest.to_string())),
+        "LIVE_STOP" => rest.is_empty().then_some(StdinControl::LiveStop),
+        "LIVE_START" => {
+            let mut provider = None;
+            let mut speak = false;
+            for part in rest.split_whitespace() {
+                if part.eq_ignore_ascii_case("speak") {
+                    speak = true;
+                } else if provider.is_none() {
+                    provider = Some(part.to_string());
+                }
+            }
+            Some(StdinControl::LiveStart { provider, speak })
+        }
+        "AUDIO" => (!rest.is_empty())
+            .then(|| decode_base64(rest).ok().map(StdinControl::Audio))
+            .flatten(),
+        "SET_DISPLAY" => rest
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n >= 1)
+            .map(StdinControl::SetDisplay),
+        "FIND_WINDOW" => (!rest.is_empty()).then(|| StdinControl::FindWindow(rest.to_string())),
         _ => Some(StdinControl::Command(trimmed.to_string())),
     }
 }
 
-fn flush_overlay_events<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) {
-    for ev_line in c.take_overlay_events() {
+fn flush_overlay_events<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) -> usize {
+    let events = c.take_overlay_events();
+    let count = events.len();
+    for ev_line in events {
         output(ev_line);
     }
+    count
+}
+
+/// Pump up to `max_msgs` ready brain events while in Live mode, forwarding
+/// `VOICE_OUT`, `LIVE_*`, `OVERLAY_*`, and `say:` lines without starving on
+/// incoming `AUDIO` chunks. Returns `Ok(saw_live_off)` or `Err(transport_err)`.
+fn drain_live_events<T: Transport>(
+    c: &mut Client<T>,
+    live_on: &mut bool,
+    last_live_capture: &mut Option<Instant>,
+    live_post_act_due: &mut Option<Instant>,
+    repaint: Duration,
+    output: &mut impl FnMut(String),
+    first_timeout: Duration,
+    max_msgs: usize,
+) -> Result<bool, String> {
+    let mut saw_live_off = false;
+    for i in 0..max_msgs {
+        let timeout = if i == 0 { first_timeout } else { Duration::ZERO };
+        let event = c.pump(timeout)?;
+        for s in c.said.drain(..) {
+            output(format!("say: {s}"));
+        }
+        let flushed = flush_overlay_events(c, output);
+        if matches!(&event, Some(BrainEvent::Commands(_))) {
+            *live_post_act_due = Some(Instant::now() + repaint);
+        }
+        if let Some(BrainEvent::LiveState(ls)) = &event
+            && !ls.on
+        {
+            *live_on = false;
+            *last_live_capture = None;
+            *live_post_act_due = None;
+            saw_live_off = true;
+        }
+        // `pump` returns `Ok(None)` both on idle timeout and after queuing a
+        // binary `VOICE_OUT` chunk into `overlay_events`; keep draining if an
+        // overlay/audio line was emitted.
+        if event.is_none() && flushed == 0 {
+            break;
+        }
+    }
+    Ok(saw_live_off)
 }
 
 /// Persistent `--stdin` session loop: keeps WebSocket, capture, UIA and hooks
@@ -738,6 +843,10 @@ fn run_stdin_loop_with_rx<T: Transport>(
     output("READY".into());
     let mut seen_tasks: HashSet<String> = HashSet::new();
     let mut queued_cmds: VecDeque<String> = VecDeque::new();
+    let mut live_on = false;
+    let mut last_live_capture: Option<Instant> = None;
+    let mut live_post_act_due: Option<Instant> = None;
+    const LIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(1000);
 
     loop {
         let next_msg = if let Some(queued) = queued_cmds.pop_front() {
@@ -762,6 +871,128 @@ fn run_stdin_loop_with_rx<T: Transport>(
                     }
                     Some(StdinControl::Deny(id)) => {
                         let _ = c.resolve_confirm(&id, false);
+                        flush_overlay_events(c, output);
+                        continue;
+                    }
+                    Some(StdinControl::LiveStart { provider, speak }) => {
+                        if !c.has_fresh_frame(Instant::now()) {
+                            let _ = c.capture_once();
+                        }
+                        match c.send_live_start(provider, speak) {
+                            Ok(()) => {
+                                live_on = true;
+                                last_live_capture = Some(Instant::now());
+                            }
+                            Err(e) => output(format!("LIVE_STATE on=false error={e}")),
+                        }
+                        if let Err(e) = drain_live_events(
+                            c,
+                            &mut live_on,
+                            &mut last_live_capture,
+                            &mut live_post_act_due,
+                            repaint,
+                            output,
+                            Duration::ZERO,
+                            16,
+                        ) {
+                            output(format!("LIVE_STATE on=false error={e}"));
+                            live_on = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(StdinControl::LiveStop) => {
+                        live_on = false;
+                        last_live_capture = None;
+                        live_post_act_due = None;
+                        if let Err(e) = c.send_live_stop() {
+                            output(format!("LIVE_STATE on=false error={e}"));
+                        } else {
+                            // Pump briefly until the brain's live.state on=false arrives,
+                            // skipping past any trailing binary VOICE_OUT frames.
+                            let stop_deadline = Instant::now() + Duration::from_millis(300);
+                            while Instant::now() < stop_deadline {
+                                let wait = stop_deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(20));
+                                match drain_live_events(
+                                    c,
+                                    &mut live_on,
+                                    &mut last_live_capture,
+                                    &mut live_post_act_due,
+                                    repaint,
+                                    output,
+                                    wait,
+                                    32,
+                                ) {
+                                    Ok(true) => break,
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        output(format!("LIVE_STATE on=false error={e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        flush_overlay_events(c, output);
+                        continue;
+                    }
+                    Some(StdinControl::Audio(pcm)) => {
+                        if live_on {
+                            if let Err(e) = c.send_audio_in(&pcm) {
+                                output(format!("LIVE_STATE on=false error={e}"));
+                                live_on = false;
+                                break;
+                            }
+                            let now = Instant::now();
+                            let post_act_ready = live_post_act_due.is_some_and(|due| now >= due);
+                            if post_act_ready || last_live_capture.is_none_or(|t| t.elapsed() >= LIVE_CAPTURE_INTERVAL) {
+                                let _ = c.capture_once();
+                                last_live_capture = Some(Instant::now());
+                                live_post_act_due = None;
+                            }
+                            if let Err(e) = drain_live_events(
+                                c,
+                                &mut live_on,
+                                &mut last_live_capture,
+                                &mut live_post_act_due,
+                                repaint,
+                                output,
+                                Duration::ZERO,
+                                16,
+                            ) {
+                                output(format!("LIVE_STATE on=false error={e}"));
+                                live_on = false;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    Some(StdinControl::SetDisplay(n)) => {
+                        match c.switch_display(n) {
+                            Ok(Some(_)) => {
+                                let _ = c.capture_once();
+                                last_live_capture = Some(Instant::now());
+                                output(format!("DISPLAY_SET {n}"));
+                            }
+                            Ok(None) => output(format!("DISPLAY_SET none {n}")),
+                            Err(e) => output(format!("DISPLAY_SET error={e}")),
+                        }
+                        flush_overlay_events(c, output);
+                        continue;
+                    }
+                    Some(StdinControl::FindWindow(query)) => {
+                        match c.find_and_focus_display(&query) {
+                            Ok(Some((display, label, moved))) => {
+                                if moved {
+                                    let _ = c.capture_once();
+                                    last_live_capture = Some(Instant::now());
+                                }
+                                output(format!("FOUND_WINDOW display={display} moved={moved} {label}"));
+                            }
+                            Ok(None) => output(format!("FOUND_WINDOW none {query}")),
+                            Err(e) => output(format!("FOUND_WINDOW error={e}")),
+                        }
                         flush_overlay_events(c, output);
                         continue;
                     }
@@ -796,6 +1027,7 @@ fn run_stdin_loop_with_rx<T: Transport>(
                 }
                 let start = Instant::now();
                 let mut quit_requested = false;
+                c.interruptible_drive = c.cfg.mode == Mode::Drive && c.cfg.scope.binding().is_none();
                 let outcome = wait_for_task_with_control(
                     c,
                     budget,
@@ -810,6 +1042,7 @@ fn run_stdin_loop_with_rx<T: Transport>(
                         quit_requested: &mut quit_requested,
                     }),
                 );
+                c.interruptible_drive = false;
                 flush_overlay_events(c, output);
                 let released = c.release_input();
                 for r in &c.results {
@@ -850,11 +1083,38 @@ fn run_stdin_loop_with_rx<T: Transport>(
                     break;
                 }
                 let _ = c.expire_confirm();
-                flush_overlay_events(c, output);
-                c.keep_alive(Duration::from_millis(10));
+                if live_on {
+                    let now = Instant::now();
+                    let post_act_ready = live_post_act_due.is_some_and(|due| now >= due);
+                    if post_act_ready || last_live_capture.is_none_or(|t| t.elapsed() >= LIVE_CAPTURE_INTERVAL) {
+                        let _ = c.capture_once();
+                        last_live_capture = Some(Instant::now());
+                        live_post_act_due = None;
+                    }
+                    if let Err(e) = drain_live_events(
+                        c,
+                        &mut live_on,
+                        &mut last_live_capture,
+                        &mut live_post_act_due,
+                        repaint,
+                        output,
+                        Duration::from_millis(10),
+                        32,
+                    ) {
+                        output(format!("LIVE_STATE on=false error={e}"));
+                        live_on = false;
+                        break;
+                    }
+                } else {
+                    flush_overlay_events(c, output);
+                    c.keep_alive(Duration::from_millis(10));
+                }
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+    if live_on {
+        let _ = c.send_live_stop();
     }
     let _ = c.release_input();
     Ok(())
@@ -943,6 +1203,10 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
                             return Err("quit".into());
                         }
                         Some(StdinControl::Command(next)) => ctx.queued_cmds.push_back(next),
+                        Some(StdinControl::LiveStart { .. } | StdinControl::LiveStop | StdinControl::SetDisplay(_) | StdinControl::FindWindow(_)) => {
+                            ctx.queued_cmds.push_back(raw);
+                        }
+                        Some(StdinControl::Audio(_)) => {}
                     },
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -967,13 +1231,18 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
         }
         // Coalesce a burst after its latest action. Let the regular check wait
         // at most one repaint, and never capture two frames back to back.
+        let latest = if c.interruptible_drive { Duration::MAX } else { regular.saturating_add(repaint) };
         let due = |response: Option<Duration>| {
             response
                 .unwrap_or(regular)
-                .min(regular.saturating_add(repaint))
+                .min(latest)
                 .max(last_attempt.saturating_add(repaint))
         };
-        let timeout = remaining.min(due(response).saturating_sub(now));
+        let timeout = if c.drive_batch_pending() {
+            remaining
+        } else {
+            remaining.min(due(response).saturating_sub(now))
+        };
         let event = c.pump(timeout.min(Duration::from_millis(15)))?;
         if let Some(ctx) = control.as_mut() {
             flush_overlay_events(c, ctx.output);
@@ -1007,6 +1276,11 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
         let now = elapsed();
         if now >= budget {
             break;
+        }
+        // A wait in a Drive batch can be a page-load or canvas settle.
+        // Schedule from the final receipt, never from an intermediate frame.
+        if c.drive_batch_pending() {
+            continue;
         }
         let actions = c.take_repaint_actions();
         if actions != 0 {
@@ -2570,5 +2844,137 @@ mod tests {
         assert!(out.contains(&"OVERLAY_CONFIRM_CLEAR k_1".into()), "{out:?}");
         assert!(out.contains(&"TASK_OK".into()), "{out:?}");
         assert!(out.contains(&"TASK_ERR task cancelled".into()), "{out:?}");
+    }
+
+    #[test]
+    fn parse_stdin_control_handles_live_verbs_and_rejects_malformed_controls() {
+        assert_eq!(
+            parse_stdin_control("LIVE_START gemini-duplex:gemini-live-duplex-1 speak"),
+            Some(StdinControl::LiveStart {
+                provider: Some("gemini-duplex:gemini-live-duplex-1".into()),
+                speak: true,
+            })
+        );
+        assert_eq!(parse_stdin_control("LIVE_STOP"), Some(StdinControl::LiveStop));
+        assert_eq!(parse_stdin_control("LIVE_STOP extra"), None);
+        assert_eq!(
+            parse_stdin_control("AUDIO AQIDBA=="),
+            Some(StdinControl::Audio(vec![1, 2, 3, 4]))
+        );
+        assert_eq!(parse_stdin_control("AUDIO"), None);
+        assert_eq!(parse_stdin_control("AUDIO !!!not-base64!!!"), None);
+        assert_eq!(parse_stdin_control("SET_DISPLAY 2"), Some(StdinControl::SetDisplay(2)));
+        assert_eq!(parse_stdin_control("SET_DISPLAY 0"), None);
+        assert_eq!(parse_stdin_control("SET_DISPLAY"), None);
+        assert_eq!(
+            parse_stdin_control("FIND_WINDOW excalidraw"),
+            Some(StdinControl::FindWindow("excalidraw".into()))
+        );
+        assert_eq!(parse_stdin_control("FIND_WINDOW"), None);
+    }
+
+    #[test]
+    fn live_stop_drains_past_voice_out_until_live_state_off() {
+        use crate::media::{self, MediaKind};
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("freefall-windows/0.2"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap(); // session.create
+        assert!(c.capture_once().unwrap());
+        while brain.recv(Duration::ZERO).unwrap().is_some() {}
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let brain_thread = std::thread::spawn(move || {
+            let mut saw_start = false;
+            let mut saw_audio = false;
+            let mut saw_stop = false;
+            while !saw_stop {
+                match brain.recv(Duration::from_secs(2)).unwrap() {
+                    Some(Incoming::Text(raw)) => {
+                        let v: Value = serde_json::from_str(&raw).unwrap();
+                        if v["type"] == ev::LIVE_START {
+                            saw_start = true;
+                            brain
+                                .send_text(encode(
+                                    ev::LIVE_STATE,
+                                    Some("s_1"),
+                                    0.1,
+                                    2,
+                                    &json!({"on": true, "provider": "gemini-duplex:gemini-live-duplex-1"}),
+                                ))
+                                .unwrap();
+                        } else if v["type"] == ev::LIVE_STOP {
+                            saw_stop = true;
+                            // Send a trailing binary VOICE_OUT chunk right before live.state on=false.
+                            brain
+                                .send_binary(media::encode(MediaKind::VoiceOut, 0.2, 1, &[1, 2, 3, 4]))
+                                .unwrap();
+                            brain
+                                .send_text(encode(
+                                    ev::LIVE_STATE,
+                                    Some("s_1"),
+                                    0.25,
+                                    3,
+                                    &json!({"on": false, "provider": "gemini-duplex:gemini-live-duplex-1"}),
+                                ))
+                                .unwrap();
+                        }
+                    }
+                    Some(Incoming::Binary(bytes)) => {
+                        if let Ok((MediaKind::AudioIn, _, _, payload)) = media::decode(&bytes)
+                            && payload == [5, 6, 7, 8]
+                        {
+                            saw_audio = true;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            assert!(saw_start && saw_audio && saw_stop);
+        });
+
+        let tx_bg = tx.clone();
+        let sender = std::thread::spawn(move || {
+            tx_bg
+                .send("LIVE_START gemini-duplex:gemini-live-duplex-1 speak".into())
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            tx_bg.send("AUDIO BQYHCA==".into()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            tx_bg.send("LIVE_STOP".into()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            tx_bg.send("QUIT".into()).unwrap();
+        });
+
+        let mut out = Vec::new();
+        run_stdin_loop_with_rx(
+            &mut c,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            &mut || false,
+            &rx,
+            &mut |line| out.push(line),
+        )
+        .unwrap();
+        sender.join().unwrap();
+        brain_thread.join().unwrap();
+
+        assert!(
+            out.iter().any(|l| l == "LIVE_STATE on=true provider=gemini-duplex:gemini-live-duplex-1"),
+            "{out:?}"
+        );
+        assert!(out.iter().any(|l| l == "VOICE_OUT AQIDBA=="), "{out:?}");
+        assert!(
+            out.iter().any(|l| l == "LIVE_STATE on=false provider=gemini-duplex:gemini-live-duplex-1"),
+            "{out:?}"
+        );
     }
 }

@@ -28,6 +28,7 @@ pub mod hooks;
 pub mod keys;
 pub mod launch;
 pub mod layout;
+pub mod preview;
 pub mod uia;
 pub mod winlist;
 
@@ -63,6 +64,15 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    match preview::parse_preview_args(&raw_args) {
+        Ok(Some(preview_args)) => return run_preview(&preview_args),
+        Ok(None) => {}
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    }
     let a = match runner::cli_args() {
         Ok(a) => a,
         Err(code) => return code,
@@ -187,6 +197,27 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         window_changed: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
+}
+
+#[cfg(windows)]
+fn run_preview(args: &preview::PreviewArgs) -> i32 {
+    let result = (|| -> Result<(), String> {
+        use std::io::Write;
+        win::init()?;
+        let report = win::capture::capture_window_previews(args)?;
+        let json = report.to_json();
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{json}").map_err(|e| format!("stdout: {e}"))?;
+        out.flush().map_err(|e| format!("stdout: {e}"))?;
+        Ok(())
+    })();
+    runner::exit_code(result)
+}
+
+#[cfg(not(windows))]
+fn run_preview(_: &preview::PreviewArgs) -> i32 {
+    eprintln!("--preview-windows runs on Windows only");
+    1
 }
 
 #[cfg(test)]

@@ -310,7 +310,9 @@ pub struct Client<T: Transport> {
     last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
-    /// Successful private actions awaiting repaint scheduling (public #549).
+    /// Return to the stdin loop between full-screen Drive commands for spoken stop.
+    pub(crate) interruptible_drive: bool,
+    /// Successful actions awaiting repaint scheduling (public #549).
     repaint_actions: u8,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
@@ -368,6 +370,24 @@ fn overlay_say_line(text: &str) -> Option<String> {
     let single = text.replace(['\r', '\n'], " ");
     let trimmed = single.trim();
     (!trimmed.is_empty()).then(|| format!("OVERLAY_SAY {trimmed}"))
+}
+
+// Only the opt-in disposable browser harness restricts system shortcuts.
+// The native Windows backend independently checks HWND, PID and creation time.
+fn bench_shortcut_allowed(line: &Line) -> bool {
+    match line {
+        Line::Press { keys } => match keys.as_slice() {
+            [key] => matches!(
+                key.as_str(),
+                "escape" | "backspace" | "delete" | "forwarddelete" | "return"
+                    | "1" | "2" | "3" | "4" | "5" | "6" | "7"
+            ),
+            [modifier, key] => modifier == "control" && matches!(key.as_str(), "l" | "t" | "a" | "z"),
+            _ => false,
+        },
+        Line::Hold { key } => key.starts_with("mouse"),
+        _ => true,
+    }
 }
 
 /// Format a posted pointer line as an `OVERLAY_POINTER` or `OVERLAY_CLICK`
@@ -461,6 +481,7 @@ impl<T: Transport> Client<T> {
             table_serial: 0,
             arbiter: InputArbiter::new(),
             repaint_actions: 0,
+            interruptible_drive: false,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -518,9 +539,13 @@ impl<T: Transport> Client<T> {
         // A task can finish before its scheduled repaint. The next command
         // must not reuse the frame from before that input.
         self.reusable_frame = None;
-        if self.binding().is_some() && matches!(self.cfg.mode, Mode::Background | Mode::Drive) {
+        if self.cfg.mode == Mode::Drive || (self.binding().is_some() && self.cfg.mode == Mode::Background) {
             self.repaint_actions = self.repaint_actions.saturating_add(1);
         }
+    }
+
+    pub(crate) fn drive_batch_pending(&self) -> bool {
+        self.interruptible_drive && !self.queue.is_empty()
     }
 
     pub(crate) fn take_repaint_actions(&mut self) -> u8 {
@@ -646,6 +671,74 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// Switch active capture to another monitor (full-screen single-monitor mode only).
+    /// Emits `OVERLAY_MONITOR` and clears stale frames so the next capture targets that screen.
+    pub fn switch_display(&mut self, display: u32) -> Result<Option<[f64; 4]>, String> {
+        let CaptureScope::FullScreen { display: current } = self.cfg.scope else {
+            return Err("cannot switch monitors in --private mode".into());
+        };
+        self.b.capture.refresh();
+        let Some(bounds) = self.b.capture.display_bounds(display) else {
+            return Ok(None);
+        };
+        if current != display {
+            self.cfg.scope = CaptureScope::FullScreen { display };
+            self.guard = FrameGuard::new(&self.cfg.scope);
+            self.frames.clear();
+            self.reusable_frame = None;
+            self.overlay_events.push(format!(
+                "OVERLAY_MONITOR {:.0} {:.0} {:.0} {:.0}",
+                bounds[0], bounds[1], bounds[2], bounds[3]
+            ));
+        }
+        Ok(Some(bounds))
+    }
+
+    /// Search all monitors for a window matching `query`; if found on another monitor
+    /// (in full-screen single-monitor mode), switch capture there and emit `OVERLAY_MONITOR`.
+    pub fn find_and_focus_display(&mut self, query: &str) -> Result<Option<(u32, String, bool)>, String> {
+        let CaptureScope::FullScreen { display: current } = self.cfg.scope else {
+            return Err("cannot switch monitors in --private mode".into());
+        };
+        self.b.capture.refresh();
+        let Some((display, label)) = self.b.capture.find_window_display(query) else {
+            return Ok(None);
+        };
+        let moved = display != current;
+        if moved {
+            self.switch_display(display)?;
+        }
+        Ok(Some((display, label, moved)))
+    }
+
+    pub fn send_live_start(&mut self, provider: Option<String>, speak: bool) -> Result<(), String> {
+        let mut data = serde_json::Map::new();
+        if let Some(p) = provider.filter(|s| !s.trim().is_empty()) {
+            data.insert("provider".into(), json!(p));
+        }
+        if speak {
+            data.insert("speak".into(), json!(true));
+        }
+        self.send(ev::LIVE_START, &serde_json::Value::Object(data))
+    }
+
+    pub fn send_live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    pub fn send_audio_in(&mut self, pcm16: &[u8]) -> Result<(), String> {
+        if pcm16.is_empty() {
+            return Ok(());
+        }
+        if !pcm16.len().is_multiple_of(2) {
+            return Err("invalid PCM16 audio chunk (odd byte length)".into());
+        }
+        self.ids += 1;
+        let seq = (self.ids & 0xFFFF_FFFF) as u32;
+        let frame = media::encode(media::MediaKind::AudioIn, self.now(), seq, pcm16);
+        self.t.send_binary(frame)
+    }
+
     pub(crate) fn enable_workflow(&mut self, token: String) {
         if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
             self.workflow = Some(Workflow {
@@ -664,6 +757,23 @@ impl<T: Transport> Client<T> {
         if let Some(step) = &mut self.workflow {
             step.input_id = None;
         }
+    }
+
+    /// The `OVERLAY_SAY` line for a finished task's last note (its `done`
+    /// summary), unless the brain already said the same trimmed words.
+    pub(crate) fn task_done_say_line(&self, task: &TaskUpdated) -> Option<String> {
+        if task.state != "done" {
+            return None;
+        }
+        let line = overlay_say_line(task.notes.last()?)?;
+        if self
+            .said
+            .iter()
+            .any(|s| overlay_say_line(s).as_deref() == Some(line.as_str()))
+        {
+            return None;
+        }
+        Some(line)
     }
 
     /// Called only for the request's own terminal update. Evidence from the
@@ -839,7 +949,11 @@ impl<T: Transport> Client<T> {
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         self.expire_confirm()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let timeout = match self.wake {
+            Some(t) => timeout.min(left(t)),
+            None if self.drive_batch_pending() => Duration::ZERO,
+            None => timeout,
+        };
         let incoming = match self.unread.pop_front() {
             Some(unread) => Some(unread?),
             None => self.t.recv(timeout)?,
@@ -847,7 +961,14 @@ impl<T: Transport> Client<T> {
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((media::MediaKind::VoiceOut, _, _, payload)) = media::decode(&bytes)
+                    && !payload.is_empty()
+                {
+                    self.overlay_events.push(format!("VOICE_OUT {}", encode_base64(payload)));
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -954,7 +1075,56 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                if let Some(line) = self.task_done_say_line(t) {
+                    if self.draw_sink.is_some() {
+                        emit_overlay_line(&line);
+                    }
+                    if let Some(text) = line.strip_prefix("OVERLAY_SAY ") {
+                        self.said.push(text.to_string());
+                    }
+                }
+            }
+            BrainEvent::LiveState(ls) => {
+                let mut parts = vec![format!("LIVE_STATE on={}", ls.on)];
+                if let Some(p) = &ls.provider {
+                    let clean = p.replace(['\r', '\n', ' '], "_");
+                    if !clean.is_empty() {
+                        parts.push(format!("provider={clean}"));
+                    }
+                }
+                if let Some(err) = &ls.error {
+                    let clean = err.replace(['\r', '\n'], " ").trim().to_string();
+                    if !clean.is_empty() {
+                        parts.push(format!("error={clean}"));
+                    }
+                }
+                self.overlay_events.push(parts.join(" "));
+            }
+            BrainEvent::LiveTranscript(lt) => {
+                let role = match lt.role {
+                    freefall_protocol::brain::Speaker::User => "user",
+                    freefall_protocol::brain::Speaker::Agent => "agent",
+                };
+                let status = if lt.is_final.unwrap_or(false) { "final" } else { "partial" };
+                let clean = lt.text.replace(['\r', '\n'], " ").trim().to_string();
+                if !clean.is_empty() {
+                    self.overlay_events
+                        .push(format!("LIVE_TRANSCRIPT {role} {status} {clean}"));
+                }
+            }
+            BrainEvent::LiveActivity(la) => {
+                let who = match la.who {
+                    freefall_protocol::brain::Speaker::User => "user",
+                    freefall_protocol::brain::Speaker::Agent => "agent",
+                };
+                let mut line = format!("LIVE_ACTIVITY {who} active={}", la.active);
+                if la.interrupted == Some(true) {
+                    line.push_str(" interrupted=true");
+                }
+                self.overlay_events.push(line);
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -978,10 +1148,55 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            let failed = !result.ok;
             self.finished.push(result);
             self.queue.pop_front();
+            if !failed && self.drive_batch_pending() {
+                // Give stdin a chance to drain CANCEL_TASK before the next stroke.
+                break;
+            }
+            if failed && !self.queue.is_empty() && self.stops_batch_after(&c) {
+                // A failed step in a full-screen Drive batch (or a shared
+                // batch prefix) stops the rest of that batch: the user should
+                // see the failure, not a pile of follow-up actions that no
+                // longer make sense. A takeover seen by poll_user NACKs them
+                // itself and drains the queue first.
+                if self.poll_user()? == Decision::Ignore {
+                    let at = self.now();
+                    while let Some(remaining) = self.queue.pop_front() {
+                        self.finished.push(CommandResult {
+                            cmd_id: remaining.cmd_id,
+                            ok: false,
+                            at,
+                            error: Some("skipped: earlier command in batch failed".into()),
+                            observed: None,
+                        });
+                    }
+                }
+                break;
+            }
         }
         self.send_results()
+    }
+
+    /// Whether a failed command stops the remaining queued commands: always in
+    /// full-screen Drive, and otherwise only when the queue behind it shares
+    /// its `<batch>:<n>`-style prefix. Bound/Background/DryRun batches keep
+    /// their per-line results so a planner can react to each one separately.
+    fn stops_batch_after(&self, failed: &WireCommand) -> bool {
+        let full_screen_drive = self.binding().is_none()
+            && self.cfg.mode == Mode::Drive
+            && match failed.mode {
+                Some(mode) => mode == Mode::Drive,
+                None => true,
+            };
+        if full_screen_drive {
+            return true;
+        }
+        let Some(prefix) = batch_prefix(&failed.cmd_id) else {
+            return false;
+        };
+        self.queue.iter().all(|c| batch_prefix(&c.cmd_id) == Some(prefix))
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -1035,6 +1250,9 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "overlay" }));
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if std::env::var_os("FREEFALL_BENCH_WINDOWS").is_some() && !bench_shortcut_allowed(&line) {
+            return Err("benchmark: shortcut outside disposable browser".into());
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -1074,8 +1292,19 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        // Inside a full-screen Drive command batch (e.g. click to focus canvas
+        // followed by drawing strokes), command #0 intentionally changes window
+        // focus/popups; only validate the pre-batch layout on command #0 (or on
+        // private/single commands) so subsequent strokes don't trip stale_target.
+        let mid_fullscreen_batch = self.binding().is_none()
+            && self.cfg.mode == Mode::Drive
+            && c.cmd_id
+                .rsplit_once('_')
+                .and_then(|(prefix, idx)| (prefix.starts_with('b') && idx.parse::<usize>().ok().is_some_and(|n| n > 0)).then_some(()))
+                .is_some();
         if mapping.is_some()
             && self.checks_frame_layout()
+            && !mid_fullscreen_batch
             && let Some(seq) = c.frame_seq.or(c.seq)
         {
             // A mapped pointer command may name a frame up to KEEP_FRAMES old.
@@ -1101,13 +1330,17 @@ impl<T: Transport> Client<T> {
                 .take(SECRET_KEEP_FRAMES)
                 .any(|(s, _)| *s == seq)
         });
-        if mapping.is_none()
+        let unbridled_drive =
+            self.cfg.auto_approve && self.cfg.mode == Mode::Drive && self.binding().is_none();
+        if !unbridled_drive
+            && mapping.is_none()
             && !frame_retained
             && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
         {
             return Err("no_frame_mapping".into());
         }
-        if c.confirmed != Some(true)
+        if !unbridled_drive
+            && c.confirmed != Some(true)
             && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
         {
             return Err(privacy::SECURE_FIELD.into());
@@ -1378,7 +1611,7 @@ impl<T: Transport> Client<T> {
     /// start when it was not), so that answers `already-open` instead
     /// of a refusal the planner kept working around. Anything else: the
     /// clients have no launcher, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         if let CaptureScope::Private {
             name: target, binding, ..
         } = &self.cfg.scope
@@ -1407,6 +1640,23 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive {
+            self.b.capture.refresh();
+            let outcome = self.b.capture.open_target(name)?;
+            if let Some(display) = outcome.display {
+                let _ = self.switch_display(display);
+            }
+            // Switching to another window or tab changes what is on screen
+            // even when the display did not change: never reuse a frame from
+            // before the open, the next grab must show the newly focused one.
+            self.record_action();
+            return Ok(json!({
+                "via": "open",
+                "open": outcome.kind,
+                "opened_app": outcome.opened_app,
+                "display": outcome.display,
+            }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
@@ -1643,6 +1893,41 @@ impl<T: Transport> Drop for Client<T> {
     }
 }
 
+/// The shared prefix of cmd_ids from one batch (`<batch>:<n>`, `<batch>#<n>`,
+/// `<batch>|<n>`), when the id carries one. Plain serial ids (`c_0001`, `c1`)
+/// have none: their batches cannot be recognized from the id alone.
+fn batch_prefix(cmd_id: &str) -> Option<&str> {
+    for (idx, ch) in cmd_id.char_indices() {
+        if matches!(ch, ':' | '#' | '|') && idx > 0 && idx + ch.len_utf8() < cmd_id.len() {
+            return Some(&cmd_id[..idx]);
+        }
+    }
+    None
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1732,6 +2017,7 @@ mod tests {
             origin: Some("user".into()),
             state: "done".into(),
             verified_input_id: Some(event_id(c.ids)),
+            notes: Vec::new(),
         };
         let batch = json!({"cmds":[{"cmd_id":"c", "line":r#"type "hello""#, "frame_seq":1, "confirmed":true}]});
         brain
@@ -1787,6 +2073,174 @@ mod tests {
         assert!(!c.capture_once().unwrap());
         assert!(!c.has_fresh_frame(Instant::now()));
         assert_eq!(*h.grabs.borrow(), 2);
+    }
+
+    #[test]
+    fn open_in_full_screen_drive_clears_reusable_frame_and_switches_display() {
+        use crate::backend::{Capture, Frame, OpenOutcome};
+        use crate::privacy::{CapturePlan, WindowInfo};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct OpenCapture {
+            inner: crate::fakes::FakeCapture,
+            outcome_display: Rc<Cell<Option<u32>>>,
+            opened: Rc<std::cell::RefCell<Vec<String>>>,
+        }
+
+        impl Capture for OpenCapture {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                let d = &self.inner.display;
+                vec![
+                    d.clone(),
+                    DisplayInfo {
+                        id: 2,
+                        width_pt: d.width_pt,
+                        height_pt: d.height_pt,
+                        scale: 1.0,
+                        origin: [d.width_pt, 0.0],
+                    },
+                ]
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.displays()
+                    .into_iter()
+                    .find(|d| d.id == display)
+                    .map(|d| [d.origin[0], d.origin[1], d.width_pt, d.height_pt])
+            }
+            fn windows(&self) -> Vec<WindowInfo> {
+                self.inner.windows()
+            }
+            fn open_target(&mut self, name: &str) -> Result<OpenOutcome, String> {
+                self.opened.borrow_mut().push(name.to_string());
+                Ok(OpenOutcome {
+                    kind: "url",
+                    opened_app: "Example - Browser".into(),
+                    display: self.outcome_display.get(),
+                })
+            }
+            fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+                self.inner.grab(display, plan)
+            }
+        }
+
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let (mut backends, _) = crate::fakes::backends(None);
+        let outcome_display = Rc::new(Cell::new(Some(2u32)));
+        let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
+        backends.capture = Box::new(OpenCapture {
+            inner: crate::fakes::FakeCapture::new(),
+            outcome_display: outcome_display.clone(),
+            opened: opened.clone(),
+        });
+        let mut cfg = ClientConfig::new("freefall-windows/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, transport, backends);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+
+        assert!(c.capture_once().unwrap());
+        assert!(c.reusable_frame.is_some());
+        let out = c.open("https://example.com").unwrap();
+        assert_eq!(out["via"], json!("open"));
+        assert_eq!(c.take_repaint_actions(), 1);
+        assert_eq!(out["display"], json!(2));
+        assert_eq!(c.cfg.scope.display(), 2, "switched to the target display");
+        assert!(c.frames.is_empty(), "old display frames were dropped");
+        assert_eq!(c.reusable_frame, None, "no stale pixels after open");
+
+        // Same display: opening another tab/window still invalidates the
+        // reusable frame so the next grab shows the new foreground window.
+        assert!(c.capture_once().unwrap());
+        assert!(c.reusable_frame.is_some());
+        let out = c.open("https://example.com/again").unwrap();
+        assert_eq!(out["display"], json!(2));
+        assert_eq!(c.cfg.scope.display(), 2);
+        assert_eq!(c.reusable_frame, None, "cleared even without a display switch");
+        assert_eq!(
+            opened.borrow().as_slice(),
+            ["https://example.com", "https://example.com/again"]
+        );
+    }
+
+    #[test]
+    fn disposable_browser_blocks_system_shortcuts() {
+        for line in [
+            "press ctrl+l", "press ctrl+t", "press enter", "press 6", "press escape",
+            "press ctrl+a", "press delete", "press del", "press backspace", "press bksp",
+        ] {
+            assert!(bench_shortcut_allowed(&lines::parse(line).unwrap()));
+        }
+        for line in ["press alt+tab", "press win+r", "press ctrl+n", "press ctrl+alt+del", "hold alt"] {
+            assert!(!bench_shortcut_allowed(&lines::parse(line).unwrap()));
+        }
+    }
+
+    #[test]
+    fn stdin_drive_can_cancel_between_two_posts() {
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let (backends, h) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, transport, backends);
+        c.interruptible_drive = true;
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+        let batch = json!({"cmds": [
+            {"cmd_id": "c1", "line": "press a", "mode": "drive"},
+            {"cmd_id": "c2", "line": "press b", "mode": "drive"}
+        ]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 2, &batch)).unwrap();
+        c.pump(Duration::ZERO).unwrap();
+        assert!(c.drive_batch_pending());
+        assert_eq!(c.take_repaint_actions(), 1);
+        c.cancel_task().unwrap();
+        assert!(!c.drive_batch_pending());
+        assert!(!c.results[1].ok);
+        assert_eq!(h.posted.borrow().len(), 2); // only a down/up
+    }
+
+    #[test]
+    fn a_failed_command_in_a_full_screen_drive_batch_skips_the_rest() {
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let (backends, h) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, transport, backends);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+        while brain.recv(Duration::ZERO).unwrap().is_some() {}
+        assert!(c.capture_once().unwrap());
+        while brain.recv(Duration::ZERO).unwrap().is_some() {}
+
+        let batch = json!({"cmds": [
+            {"cmd_id": "c1", "line": "press a", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "c2", "line": "click 10 20", "frame_seq": 9999, "mode": "drive"},
+            {"cmd_id": "c3", "line": "press b", "frame_seq": 1, "mode": "drive"},
+        ]});
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 2, &batch))
+            .unwrap();
+        c.pump(Duration::ZERO).unwrap();
+        let results = &c.results;
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(results[0].ok, "{results:?}");
+        assert!(!results[1].ok, "{results:?}");
+        assert_eq!(results[1].error.as_deref(), Some("no_frame_mapping"));
+        assert_eq!(results[1].cmd_id, "c2");
+        assert!(!results[2].ok, "{results:?}");
+        assert_eq!(results[2].cmd_id, "c3");
+        assert_eq!(
+            results[2].error.as_deref(),
+            Some("skipped: earlier command in batch failed")
+        );
+        assert!(results[2].observed.is_none());
+        assert!(c.queue.is_empty());
+        let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+        assert_eq!(posted, ["key_down a", "key_up a"], "c3 never ran");
     }
 
     #[test]
@@ -2006,6 +2460,69 @@ mod tests {
     }
 
     #[test]
+    fn done_task_summary_is_announced_once_and_never_repeats_a_say() {
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends(None);
+        let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), transport, backends);
+        let (sink, _, _) = recording_sink();
+        c.set_draw_sink(sink);
+        created(&mut brain);
+        c.start(Duration::from_secs(5)).unwrap();
+
+        // An active task's note is not spoken.
+        let active = json!({"task_id": 1, "state": "active", "title": "Open Notes", "notes": ["working"]});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &active))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert!(c.said.is_empty(), "{:?}", c.said);
+
+        // A done task's last note (the planner's summary) is spoken once.
+        let done = json!({"task_id": 1, "state": "done", "title": "Open Notes",
+            "notes": ["instant: open", "Opened Notes, your notes are ready."]});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 2.0, 3, &done))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(c.said, vec!["Opened Notes, your notes are ready."]);
+        let task = match BrainEvent::parse(&encode(ev::TASK_UPDATED, Some("s_1"), 2.0, 3, &done)).unwrap() {
+            BrainEvent::TaskUpdated(t) => t,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(c.task_done_say_line(&task), None, "already announced");
+        // A repeated done update with the same notes (e.g. with routine data)
+        // does not speak the summary again.
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 3.0, 4, &done))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(c.said, vec!["Opened Notes, your notes are ready."]);
+
+        // Words the brain already said during the task are not repeated,
+        // even when trimmed or wrapped across lines differently.
+        let said = json!({"text": "Already said"});
+        brain
+            .send_text(encode(ev::SAY, Some("s_1"), 4.0, 5, &said))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        let repeated = json!({"task_id": 2, "state": "done", "title": "Other",
+            "notes": ["  Already\nsaid  "]});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 5.0, 6, &repeated))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(c.said, vec!["Opened Notes, your notes are ready.", "Already said"]);
+
+        // Empty notes or a note of only whitespace are never spoken.
+        let blank = json!({"task_id": 3, "state": "done", "title": "Blank", "notes": ["  \n "]});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 6.0, 7, &blank))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(c.said.len(), 2);
+    }
+
+    #[test]
     fn confirm_requests_are_auto_approved_only_when_auto_approve_is_on() {
         for (auto_approve, expected) in [(false, false), (true, true)] {
             let (transport, mut brain) = crate::transport::mem_pair();
@@ -2203,5 +2720,45 @@ mod tests {
         let nack: Value = serde_json::from_str(&nack).unwrap();
         assert_eq!(nack["type"], ev::INPUT_NACK);
         assert_eq!(nack["data"]["scope"], "user-input");
+    }
+
+    #[test]
+    fn fullscreen_drive_auto_approve_allows_typing_without_secure_field() {
+        for (auto_approve, expect_ok) in [(false, false), (true, true)] {
+            let (transport, mut brain) = crate::transport::mem_pair();
+            let (backends, _) = crate::fakes::backends(None);
+            let mut cfg = ClientConfig::new("freefall-test/0.1");
+            cfg.mode = Mode::Drive;
+            cfg.drive_consent = true;
+            cfg.auto_approve = auto_approve;
+            let mut c = Client::new(cfg, transport, backends);
+            created(&mut brain);
+            c.start(Duration::from_secs(5)).unwrap();
+            while brain.recv(Duration::ZERO).unwrap().is_some() {}
+            assert!(c.capture_once().unwrap());
+            while brain.recv(Duration::ZERO).unwrap().is_some() {}
+
+            let cmds = json!({
+                "cmds": [
+                    {
+                        "cmd_id": "b1_0",
+                        "line": "type \"excalidraw.com\"",
+                        "seq": 1,
+                        "frame_seq": 1,
+                        "mode": "drive"
+                    }
+                ]
+            });
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 2, &cmds))
+                .unwrap();
+            c.pump(Duration::ZERO).unwrap();
+
+            assert_eq!(c.results.len(), 1, "expected 1 command result: {:?}", c.results);
+            assert_eq!(c.results[0].ok, expect_ok, "auto_approve={auto_approve}: {:?}", c.results);
+            if !expect_ok {
+                assert_eq!(c.results[0].error.as_deref(), Some("secure_field"));
+            }
+        }
     }
 }

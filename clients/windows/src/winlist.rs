@@ -516,11 +516,45 @@ pub(crate) fn display_for_window(rect: [f64; 4], displays: &[[f64; 4]]) -> Optio
 pub(crate) struct WindowRequest<'a> {
     pub app: &'a str,
     pub title: Option<&'a str>,
+    pub spoken_hint: Option<&'a str>,
     pub displays: &'a [[f64; 4]],
     pub foreground: isize,
 }
 
+pub(crate) fn matches_spoken_hint(title: &str, hint: &str) -> bool {
+    !hint.is_empty() && title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>().contains(hint)
+}
+
 impl WindowRequest<'_> {
+    // Browser discovery must apply the same scope as capture, including the
+    // display, process instance and popup exclusions, before touching UIA.
+    pub(crate) fn eligible(
+        &self,
+        w: &RawWindow,
+        start: &dyn Fn(u32) -> Option<u64>,
+        image: &dyn Fn(u32) -> Option<String>,
+        owner_hwnd: &dyn Fn(isize) -> isize,
+    ) -> Option<TargetBinding> {
+        if !w.on_screen()
+            || w.hwnd == 0
+            || is_shell_window(&w.class)
+            || !self.displays.iter().any(|&d| overlaps(w.rect(), d))
+        {
+            return None;
+        }
+        // Only an explicitly pinned title may name a popup.
+        if self.title.is_none()
+            && (w.tool
+                || owner_hwnd(w.hwnd) != 0
+                || (exe_matches(self.app, "explorer") && !FOLDER_CLASSES.contains(&w.class.as_str())))
+        {
+            return None;
+        }
+        let pid = owner(w).0;
+        let start_time = start(pid)?;
+        exe_matches(&image(pid)?, self.app).then_some(TargetBinding { pid, start_time })
+    }
+
     pub fn resolve(
         &self,
         raws: &[RawWindow],
@@ -536,35 +570,21 @@ impl WindowRequest<'_> {
         let mut candidate = None;
         let mut ambiguous = false;
         for w in raws {
-            if !w.on_screen()
-                || w.hwnd == 0
-                || is_shell_window(&w.class)
-                || !self.displays.iter().any(|&d| overlaps(w.rect(), d))
-            {
+            let Some(target) = self.eligible(w, start, image, owner_hwnd) else {
                 continue;
-            }
-            // A named popup is a valid explicit scope. Automatic selection
-            // treats popups as part of the independent window that owns them.
-            if needle.is_none()
-                && (w.tool
-                    || owner_hwnd(w.hwnd) != 0
-                    || (exe_matches(self.app, "explorer") && !FOLDER_CLASSES.contains(&w.class.as_str())))
-            {
-                continue;
-            }
-            let pid = owner(w).0;
-            let Some(start_time) = start(pid) else { continue };
-            if !image(pid).is_some_and(|path| exe_matches(&path, self.app)) {
-                continue;
-            }
-            let current = (TargetBinding { pid, start_time }, w.hwnd);
+            };
+            let current = (target, w.hwnd);
             if let Some(needle) = &needle {
                 if !needle.is_empty() && title(w.hwnd).to_ascii_lowercase().contains(needle) {
                     return Ok(current); // explicit title retains topmost-match semantics
                 }
                 continue;
             }
-            if belongs_to(self.foreground, w.hwnd, owner_hwnd) {
+            if let Some(hint) = self.spoken_hint {
+                if !matches_spoken_hint(&title(w.hwnd), hint) {
+                    continue;
+                }
+            } else if belongs_to(self.foreground, w.hwnd, owner_hwnd) {
                 return Ok(current);
             }
             ambiguous |= candidate.replace(current).is_some();
@@ -580,6 +600,7 @@ impl WindowRequest<'_> {
                 "no visible window of {:?} matching --window {title:?} on the selected display(s)",
                 self.app
             ),
+            None if self.spoken_hint.is_some() => "no matching spoken window on the selected display(s)".into(),
             None => format!("no eligible window of {:?} on the selected display(s)", self.app),
         })
     }
@@ -771,6 +792,7 @@ mod tests {
         WindowRequest {
             app: "chrome",
             title,
+            spoken_hint: None,
             displays,
             foreground,
         }
@@ -781,6 +803,29 @@ mod tests {
             &|h| format!("Title {h}"),
             &popup_owner,
         )
+    }
+
+    #[test]
+    fn spoken_hint_must_match_one_eligible_window_even_with_a_foreground() {
+        let windows = [raw(1, 10, [20, 20, 800, 600]), raw(2, 10, [20, 20, 800, 600])];
+        let select = |second: &str| WindowRequest {
+            app: "brave",
+            title: None,
+            spoken_hint: Some("openrouter"),
+            displays: &[RIGHT],
+            foreground: 1,
+        }.resolve(
+            &windows, &|_| Some(1), &|_| Some("brave.exe".into()),
+            &|h| if h == 1 { "Mail".into() } else { second.into() }, &|_| 0,
+        );
+        assert_eq!(select("Open Router | Credits").unwrap().1, 2);
+        assert!(select("News").is_err());
+        let duplicate = WindowRequest {
+            app: "brave", title: None, spoken_hint: Some("openrouter"), displays: &[RIGHT], foreground: 1,
+        }.resolve(
+            &windows, &|_| Some(1), &|_| Some("brave.exe".into()), &|_| "OpenRouter".into(), &|_| 0,
+        );
+        assert!(duplicate.unwrap_err().contains("multiple visible"));
     }
 
     #[test]

@@ -102,6 +102,10 @@ def test_make_backend_builds_the_duplex_backend_and_needs_a_key(monkeypatch):
     b = make_backend("gemini-duplex:gemini-live-duplex-1", Config(), silence_ms=300)
     assert isinstance(b, ia.GeminiInteractionsBackend) and b.name == "gemini-duplex:gemini-live-duplex-1"
     assert b.url == "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
+    # Passing gemini-live:gemini-live-duplex-1 also routes to the Interactions backend and fallback chain.
+    b_alias = make_backend("gemini-live:gemini-live-duplex-1", Config(), silence_ms=300)
+    assert isinstance(b_alias, ia.GeminiInteractionsBackend) and b_alias.name == "gemini-duplex:gemini-live-duplex-1"
+    assert fallbacks("gemini-live:gemini-live-duplex-1")[0] == "gemini-live:gemini-live-1"
     monkeypatch.delenv("GEMINI_API_KEY")
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     with pytest.raises(ProviderError, match="GEMINI_API_KEY"):

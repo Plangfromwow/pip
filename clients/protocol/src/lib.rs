@@ -527,6 +527,25 @@ pub struct TaskUpdated {
     /// outcome the brain verified. A terminal state alone is not proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_input_id: Option<String>,
+    /// The task's notes, oldest first, as the brain's `describe` sends them.
+    /// On a done task the last note is the planner's `done` summary. Missing
+    /// from older brains. The wire schema allows a single string too.
+    #[serde(default, deserialize_with = "lenient_notes", skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Task notes as a list of strings: an array as sent, a single string as one
+/// note, anything else as none.
+fn lenient_notes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::String(s) => vec![s],
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -540,6 +559,9 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(brain::LiveState),
+    LiveTranscript(brain::LiveTranscript),
+    LiveActivity(brain::LiveActivity),
     Other(String),
 }
 
@@ -572,6 +594,9 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         };
@@ -677,5 +702,39 @@ mod tests {
             let c = created(&format!(r#","screen_local":{garbled}"#));
             assert_eq!(c.screen_local, None, "{garbled}");
         }
+    }
+
+    #[test]
+    fn task_updated_notes_are_optional_and_read_when_present() {
+        let without = r#"{"type":"task.updated","data":{"task_id":1,"state":"done","title":"Open Notes"}}"#;
+        match BrainEvent::parse(without).unwrap() {
+            BrainEvent::TaskUpdated(t) => {
+                assert_eq!(t.state, "done");
+                assert!(t.notes.is_empty(), "an older brain sends no notes");
+            }
+            other => panic!("{other:?}"),
+        }
+        let with = r#"{"type":"task.updated","data":{"task_id":1,"state":"done","title":"Open Notes","notes":["instant: open","Opened Notes"]}}"#;
+        match BrainEvent::parse(with).unwrap() {
+            BrainEvent::TaskUpdated(t) => {
+                assert_eq!(t.notes, vec!["instant: open".to_string(), "Opened Notes".to_string()]);
+                assert_eq!(t.notes.last().map(String::as_str), Some("Opened Notes"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let single = r#"{"type":"task.updated","data":{"task_id":1,"state":"done","title":"Open Notes","notes":"Opened Notes"}}"#;
+        match BrainEvent::parse(single).unwrap() {
+            BrainEvent::TaskUpdated(t) => assert_eq!(t.notes, vec!["Opened Notes".to_string()]),
+            other => panic!("{other:?}"),
+        }
+        let empty = TaskUpdated {
+            task_id: serde_json::json!(1),
+            state: "active".into(),
+            title: "t".into(),
+            origin: None,
+            verified_input_id: None,
+            notes: Vec::new(),
+        };
+        assert!(!serde_json::to_string(&empty).unwrap().contains("notes"));
     }
 }

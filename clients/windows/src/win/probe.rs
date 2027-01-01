@@ -194,7 +194,7 @@ fn frame_host(pid: u32, class: &str) -> bool {
     class == winlist::FRAME_HOST_CLASS && image_path(pid).is_some_and(|p| winlist::is_frame_host_image(&p))
 }
 
-fn raw_window(h: HWND) -> RawWindow {
+pub(crate) fn raw_window(h: HWND) -> RawWindow {
     // SAFETY: read-only queries on a window handle; a stale handle fails harmlessly.
     unsafe {
         // Fast-path: ~85% of EnumWindows HWNDs are invisible. Checking visibility
@@ -268,9 +268,47 @@ pub fn clear_bound_window() {
     PLANNED_WINDOWS.with(|cell| cell.borrow_mut().clear());
 }
 
-fn owner_hwnd(raw: isize) -> isize {
+pub(crate) fn owner_hwnd(raw: isize) -> isize {
     // SAFETY: read-only query on a top-level window.
     unsafe { GetWindow(hwnd(raw), GW_OWNER) }.map_or(0, |h| h.0 as isize)
+}
+
+// Opt-in local benchmark. A private Brave profile and a scratch editor
+// supply exact window/process identities. Never resolve a name globally.
+pub(super) fn bench_window(app: &str) -> Result<Option<(HWND, TargetBinding)>, String> {
+    let Some(spec) = std::env::var_os("FREEFALL_BENCH_WINDOWS") else {
+        return Ok(None);
+    };
+    let (hwnd, target) = bench_identity(&spec.to_string_lossy(), app)
+        .ok_or("benchmark: target outside disposable windows")?;
+    let h = HWND(hwnd as *mut _);
+    if pid_of(h) != target.pid || start_time(target.pid) != Some(target.start_time) {
+        return Err("benchmark: window identity changed".into());
+    }
+    Ok(Some((h, target)))
+}
+
+fn bench_identity(spec: &str, app: &str) -> Option<(isize, TargetBinding)> {
+    for entry in spec.split(',') {
+        let mut fields = entry.split(':');
+        if fields.next()?.eq_ignore_ascii_case(app) {
+            let hwnd = fields.next()?.parse().ok()?;
+            let pid = fields.next()?.parse().ok()?;
+            let start_time = fields.next()?.parse().ok()?;
+            return Some((hwnd, TargetBinding { pid, start_time }));
+        }
+    }
+    None
+}
+
+#[test]
+fn bench_identity_requires_exact_name_and_process_birth() {
+    let spec = "Brave:23:456:789,Notepad:11:222:333";
+    assert_eq!(bench_identity(spec, "brave").unwrap().0, 23);
+    assert_eq!(bench_identity(spec, "Notepad").unwrap().1.start_time, 333);
+    assert!(bench_identity(spec, "Note").is_none());
+    assert!(bench_identity("Brave:1:2", "Brave").is_none());
+    assert!(bench_identity(spec, "https://example.com").is_none());
 }
 
 pub(crate) fn root_of(h: HWND) -> HWND {
@@ -288,30 +326,99 @@ pub(crate) fn bind_private(app: &str, needle: Option<&str>, displays: &[[f64; 4]
         .find(|w| w.hwnd == front && w.on_screen())
         .filter(|w| image_path(winlist::owner(w).0).is_some_and(|p| winlist::exe_matches(&p, app)))
         .map_or(0, |w| w.hwnd);
+    let hint = std::env::var("PIP_WINDOW_HINT").ok().filter(|_| needle.is_none());
+    // ':' cannot occur in a normalized title hint. Older title-only clients
+    // therefore reject a tab or hwnd request rather than choosing the foreground.
+    let tab = hint.as_deref().and_then(|s| s.strip_prefix("tab:"));
+    let exact_hwnd = hint.as_deref().and_then(|s| {
+        s.starts_with("hwnd:").then_some(s)
+    });
     let request = winlist::WindowRequest {
         app,
         title: needle,
+        spoken_hint: hint.as_deref(),
         displays,
         foreground,
     };
-    let (target, raw) = request.resolve(&raws, &memo_start_time(), &image_path, &title, &owner_hwnd)?;
-    // SAFETY: stale handles return zero.
-    let thread = unsafe { GetWindowThreadProcessId(hwnd(raw), None) };
-    let rect = raws.iter().find(|w| w.hwnd == raw).ok_or("stale_target")?.rect();
-    let bound = BoundWindow {
-        target,
-        hwnd: raw,
-        thread,
-        display: winlist::display_for_window(rect, displays).ok_or("stale_target")?,
+    let bound = if let Some(spec) = exact_hwnd {
+        bind_exact_hwnd(&request, &raws, spec)?
+    } else if let Some(key) = tab {
+        bind_browser_tab(&request, &raws, key)?
+    } else {
+        let (target, raw) = request.resolve(&raws, &memo_start_time(), &image_path, &title, &owner_hwnd)?;
+        let rect = raws.iter().find(|w| w.hwnd == raw).ok_or("stale_target")?.rect();
+        binding(target, raw, rect, displays)?
     };
+    let raw = bound.hwnd;
     let live = bound.live().ok_or("stale_target")?;
     if winlist::display_for_window(live.rect(), displays) != Some(bound.display)
+        || (exact_hwnd.is_some() && live.excluded_from_capture)
+        || (tab.is_none()
+            && exact_hwnd.is_none()
+            && hint.as_ref().is_some_and(|s| !winlist::matches_spoken_hint(&title(raw), s)))
         || needle.is_some_and(|s| !title(raw).to_ascii_lowercase().contains(&s.trim().to_ascii_lowercase()))
     {
         return Err("stale_target".into());
     }
     *BOUND_WINDOW.write().unwrap() = Some(bound);
-    Ok(target)
+    Ok(bound.target)
+}
+
+fn bind_exact_hwnd(request: &winlist::WindowRequest<'_>, raws: &[RawWindow], spec: &str) -> Result<BoundWindow, String> {
+    let (wanted_hwnd, wanted_pid, wanted_start) =
+        crate::preview::parse_hwnd_hint(spec).ok_or("stale_target")?;
+    let w = raws.iter().find(|w| w.hwnd == wanted_hwnd).ok_or("stale_target")?;
+    if w.excluded_from_capture {
+        return Err("stale_target".into());
+    }
+    let start = memo_start_time();
+    let target = request
+        .eligible(w, &start, &image_path, &owner_hwnd)
+        .ok_or("stale_target")?;
+    if target.pid != wanted_pid || target.start_time != wanted_start {
+        return Err("stale_target".into());
+    }
+    binding(target, w.hwnd, w.rect(), request.displays)
+}
+
+fn binding(target: TargetBinding, raw: isize, rect: [f64; 4], displays: &[[f64; 4]]) -> Result<BoundWindow, String> {
+    // SAFETY: stale handles return zero.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd(raw), None) };
+    Ok(BoundWindow {
+        target,
+        hwnd: raw,
+        thread,
+        display: winlist::display_for_window(rect, displays).ok_or("stale_target")?,
+    })
+}
+
+fn bind_browser_tab(request: &winlist::WindowRequest<'_>, raws: &[RawWindow], key: &str) -> Result<BoundWindow, String> {
+    let browsers = ["brave", "chrome", "msedge", "firefox", "opera", "vivaldi"];
+    if !browsers.iter().any(|app| winlist::exe_matches(request.app, app))
+        || key.chars().count() < 2
+        || !key.chars().all(char::is_alphanumeric)
+    {
+        return Err("no matching spoken window or browser tab".into());
+    }
+    let start = memo_start_time();
+    let mut roots = Vec::new();
+    for w in raws {
+        if let Some(target) = request.eligible(w, &start, &image_path, &owner_hwnd) {
+            roots.push(binding(target, w.hwnd, w.rect(), request.displays)?);
+        }
+    }
+    let handles: Vec<_> = roots.iter().map(|b| b.hwnd).collect();
+    let selected = super::browser_tabs::select_unique(&handles, key, |h| {
+        roots.iter().any(|b| {
+            b.hwnd == h
+                && b.live().is_some_and(|w| {
+                    owner_hwnd(h) == 0
+                        && !w.tool
+                        && winlist::display_for_window(w.rect(), request.displays) == Some(b.display)
+                })
+        })
+    })?;
+    roots.into_iter().find(|b| b.hwnd == selected).ok_or_else(|| "stale_target".into())
 }
 
 impl BoundWindow {

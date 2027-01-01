@@ -39,7 +39,9 @@ def plain_note(text: str) -> str:
 _MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
 - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return."""
 # Off macOS the shortcut key is ctrl; `cmd` (alias win) is the Windows or Super key.
-_WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
+_WINDOWS_SHORTCUTS = """- To switch to an open window/app (even on another monitor or minimized) or launch one, write open "App or Window Name" (e.g. open "Brave", open "T3", open "Excalidraw", open "Notepad") and end the turn. Prefer open "..." over clicking taskbar icons or pressing alt+tab.
+- To open a website in a new browser tab, write open "https://excalidraw.com" (the full https:// URL) on its own line and end the turn — it opens directly in the default browser and switches to its monitor. Alternatively, if a browser window is already focused, click its New Tab (+) button or press ctrl+t, type the full URL, and press return.
+- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Windows key: press it alone, never in a shortcut.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.
@@ -117,7 +119,7 @@ Language: the user speaks {name}. Read the task and what they say in {name}. Com
 # MAX_STROKE_POINTS); the prompt only tells the model about them.
 DRAW_IN_APP = f"""- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke; for a curve or a freehand shape write hold mouse left, then move X Y along the path (one point per line, close enough together to follow the shape), then release mouse. A drawing may take more than 6 lines in one turn, but at most {MAX_STROKES_PER_TURN} strokes and {MAX_STROKE_POINTS} move points in one stroke: lines past that are skipped, so finish a bigger drawing next turn. Never reply that you cannot draw.
 - Never use overlay markup commands (box, circle, ellipse, line, arrow, stroke, pen, marker) when asked to draw a picture or shape inside an app or canvas (like Excalidraw, Paint, Figma, or a whiteboard): overlay commands only draw temporary highlights on screen and never modify the app's canvas. Always use the app's tools with drag or hold mouse left / move / release mouse.
-- In whiteboard and diagram apps like Excalidraw, shape and line tools (Rectangle, Line, Arrow, Ellipse) automatically reset back to the Selection tool after one drag unless you click the Lock ("Keep selected tool active") button or press q, or re-select the tool before each drag; the freehand Draw/Pencil tool stays active across strokes. Prefer clicking toolbar buttons (press #N or click X Y) so tool selection works in background mode too. For a multi-part drawing (like a house: walls rectangle, pitched triangular roof, door, windows), plan clean well-proportioned coordinates on the open canvas across turns and verify the finished drawing on the canvas screenshot before writing done.
+- In whiteboard and diagram apps like Excalidraw, shape and line tools (Rectangle, Line, Arrow, Ellipse) automatically reset back to the Selection tool after one drag unless you click the Lock ("Keep selected tool active") button or press q, or re-select the tool before each drag; the freehand Draw/Pencil tool stays active across strokes. Clicking the canvas once dismisses any welcome splash, and toolbar clicks (press #N or click X Y) or Excalidraw shortcuts (2=Rectangle, 3=Diamond, 4=Ellipse, 5=Arrow, 6=Line, 7=Draw) select tools cleanly. For a multi-part drawing (like a house: walls rectangle, pitched triangular roof, door, windows), plan clean well-proportioned coordinates on the open canvas, keep going autonomously across turns without asking the user until every part is drawn, and verify the finished drawing on the canvas screenshot before writing done.
 - Never draw a signature or initials, in a signature box or anywhere else: that signs for the user. Do it only after the user explicitly confirms they want you to sign for them; until then, ask with say "..." and stop."""
 
 
@@ -355,6 +357,12 @@ def system_prompt(
         if not elements:
             for numbered, by_sight in FINDER_WITHOUT_ELEMENTS:
                 prompt = prompt.replace(numbered, by_sight)
+    elif app_client and not guide and platform == "windows":
+        win_open_line = (
+            'open "https://example.com" (open a website in a new browser tab directly)\n'
+            'open "Name"               (switch to an open window/app across monitors or launch it: open "Brave", open "T3")\n'
+        )
+        prompt = prompt.replace("wait MS ", win_open_line + "wait MS ", 1)
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

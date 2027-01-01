@@ -95,6 +95,45 @@ def test_grammar_matches(text, kind, extra):
 
 
 @pytest.mark.parametrize(
+    "text, name, local",
+    [
+        ("Switch back to Brave", "Brave", False),
+        ("go back to Notepad", "Notepad", False),
+        ("Return to T3 Code", "T3 Code", False),
+        ("back to Brave", "Brave", False),
+        ("Please switch back to Brave.", "Brave", False),
+        ("return to the Notes app", "Notes", True),
+        ("Switch back to the Notepad app please", "Notepad", True),
+    ],
+)
+def test_switch_back_and_return_to_an_app_are_instant_opens(text, name, local):
+    m = instant.match(text)
+    assert m == instant.Intent("open", text=name, switch=True, local=local)
+    assert instant.plan(m, 640, 400) == [f'open "{name}"']
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "go back",  # browser back shortcut, not an open
+        "switch back",  # missing "to <app>"
+        "switch back to brave and draw a house",
+        "go back to example.com and click login",
+        "go back to the previous page",
+        "return to the previous page",
+        "back to the next tab",
+        "go back to the inbox",
+    ],
+)
+def test_switch_back_keeps_browser_back_and_multi_step_phrases_out(text):
+    m = instant.match(text, platform="macos", app="Safari")
+    if text == "go back":
+        assert m is not None and m.kind == "press" and m.keys == ("cmd", "[")
+    else:
+        assert m is None
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "find the cheapest flight to Lisbon",

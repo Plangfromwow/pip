@@ -246,20 +246,21 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
             // so HTML5 canvases (Excalidraw, Figma, Paint) see real pointerdown,
             // intermediate pointermove frames, and pointerup instead of a single
             // zero-duration jump that gets coalesced or discarded.
-            const STEPS: usize = 8;
-            let mut out = Vec::with_capacity(4 + STEPS * 2);
+            const STEPS: usize = 6;
+            let mut out = Vec::with_capacity(6 + STEPS * 3);
             out.push(MouseMove { x: gx1, y: gy1 });
-            out.push(Sleep { ms: 15 });
+            out.push(Sleep { ms: 8 });
             out.push(MouseDown { button: Button::Left });
-            out.push(Sleep { ms: 40 });
+            out.push(Sleep { ms: 15 });
             for i in 1..=STEPS {
                 let t = i as f64 / STEPS as f64;
                 out.push(MouseMove {
                     x: gx1 + (gx2 - gx1) * t,
                     y: gy1 + (gy2 - gy1) * t,
                 });
-                out.push(Sleep { ms: 12 });
+                out.push(Sleep { ms: 6 });
             }
+            out.push(Sleep { ms: 6 });
             out.push(MouseUp { button: Button::Left });
             out
         }
@@ -493,7 +494,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(moves.len(), 8);
+        assert_eq!(moves.len(), 6);
         assert!((moves.last().unwrap().0 - end.0).abs() < 1e-6);
         assert!((moves.last().unwrap().1 - end.1).abs() < 1e-6);
         assert!(events[down_idx..up_idx].iter().any(|e| matches!(e, PlannedEvent::Sleep { .. })));

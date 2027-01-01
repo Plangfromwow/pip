@@ -48,6 +48,9 @@ def make_backend(spec: str | None, config, *, speak: bool = False, **kw) -> Live
     mod = LIVE_VENDORS.get(vendor)
     if mod is None:
         raise ValueError(f"unknown live provider {vendor!r}; known: {', '.join(sorted(LIVE_VENDORS))}")
+    # gemini-live-duplex-1 runs only on the Live Interactions API, not BidiGenerateContent.
+    if mod == "gemini" and "duplex" in model:
+        mod = "interactions"
     module = importlib.import_module(f"{__name__}.{mod}")
     # Only the OpenAI-compatible backends negotiate voice output on connect.
     if mod in ("openai", "qwen"):
@@ -67,4 +70,7 @@ FALLBACKS: dict[tuple[str, str], tuple[str, ...]] = {
 def fallbacks(spec: str | None) -> tuple[str, ...]:
     """Specs to try, in order, after `spec` fails to connect."""
     vendor, model = split_spec(spec or DEFAULT_LIVE)
-    return FALLBACKS.get((LIVE_VENDORS.get(vendor, ""), model), ())
+    mod = LIVE_VENDORS.get(vendor, "")
+    if mod == "gemini" and "duplex" in model:
+        mod = "interactions"
+    return FALLBACKS.get((mod, model), ())

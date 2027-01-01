@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import re
 import struct
 import sys
@@ -148,6 +149,7 @@ DRIVE_REFUSED = "drive refused: Drive needs the app that started this brain, or 
 # Live vendor -> (company, Keychain account) for "Live needs a ... key".
 LIVE_KEYS = {
     "gemini-live": ("Gemini", "GEMINI_API_KEY"),
+    "gemini-duplex": ("Gemini", "GEMINI_API_KEY"),
     "openai-realtime": ("OpenAI", "OPENAI_API_KEY"),
     "realtime": ("OpenAI", "OPENAI_API_KEY"),
     "openai": ("OpenAI", "OPENAI_API_KEY"),
@@ -527,6 +529,7 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        self._batch_cmd_ids: set[str] = set()
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -1363,12 +1366,21 @@ class Session:
                         self.planning.drive_end_why = "consent_off"
                         self.planning.killswitch.trigger(DRIVE_TURNED_OFF)
             case "computer.command.results":
+                if self.telemetry and os.environ.get("FREEFALL_BENCH_WINDOWS"):
+                    self.telemetry.event("bench_receipts", posted=sum(
+                        r.get("ok") is True for r in d["results"] if isinstance(r, dict)
+                    ))
                 for r in d["results"]:
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
+                    if not isinstance(r, dict):
+                        continue
+                    cid = r.get("cmd_id")
                     current = getattr(self, "cmd_id", None)
-                    if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
+                    if current is not None and cid == current:
                         self.resolve(current, r)
+                    elif isinstance(cid, str) and cid in self._batch_cmd_ids:
+                        self.resolve(cid, r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
@@ -1377,7 +1389,13 @@ class Session:
                 if self.drive_open is not None and d["request_id"] == self.drive_open:
                     self.resolve(self.drive_open, d["approved"] is True)
             case "computer.input.nack":
+                interrupted = self.current
+                if self.telemetry and os.environ.get("FREEFALL_BENCH_WINDOWS"):
+                    self.telemetry.event("bench_nack", scope=d.get("scope"),
+                                         released=d.get("released"), skipped=len(d.get("cmd_ids", [])))
                 await self.stop(reason=self.NACK_REASONS.get(d.get("scope"), "The app stopped the task"))
+                if self.telemetry and os.environ.get("FREEFALL_BENCH_WINDOWS") and interrupted in self.stopped:
+                    self.telemetry.event("bench_stopped", task_id=interrupted)
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -1729,7 +1747,67 @@ class Session:
         model = NoModel() if replay else None
         if scripted(spec) and not self.scripted_ok(self.mode, model.name if model else spec):
             raise DryRunOnly()
+        if (
+            not replay
+            and self.mode == "drive"
+            and not self.local
+            and not self.private_capture
+            and os.environ.get("FREEFALL_FAST_DRIVE") == "1"
+        ):
+            return self._fast_drive_brain(spec)
         return self.brain(provider, decider, planning=True, model=model)
+
+    def _fast_drive_brain(self, spec: str):
+        """Dedicated unbridled Windows Drive controller (FastDriveLoop)."""
+        from ..brain.fast_drive import FastDriveBrain
+
+        cfg = self.cfg
+        sink = WireSink(self, scripted=scripted(spec), provider=spec)
+        sync_held(sink.held, self.state.get("held", []))
+        b = FastDriveBrain(
+            provider=get_provider(spec, cfg),
+            escalation_provider=(
+                get_provider(cfg.escalate_model, cfg)
+                if spec == cfg.provider and cfg.escalate_model and not scripted(spec)
+                else None
+            ),
+            executor=sink,
+            ring=self.ring,
+            clock=self.clock,
+            config=BrainConfig(
+                planner_tools="off",
+                dry_run=False,
+                max_turns=cfg.turns_for(self.mode),
+                max_seconds=cfg.max_seconds,
+                max_tokens=max(900, cfg.max_tokens),
+                frames_per_turn=1,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space="norm1000",
+                language=cfg.stt_language,
+                guide=False,
+                platform=self.platform,
+                app_client=True,
+                background=False,
+                private_drive=False,
+                whole_screen=True,
+                draw=False,
+                draw_visible=False,
+                named_press=False,
+                read_back=False,
+                read_back_stop_on_change=False,
+            ),
+            telemetry=self.telemetry,
+            frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
+            say_fn=lambda text: self.emit("say", text=text[:300]),
+            stopping=lambda: self.stopping or self.closing or self.guard_tripped(),
+        )
+        if self.memory:
+            hint = memory_hint(self.memory)
+            b.private_hints.append(hint)
+        if earlier := self.history:
+            hint = history_hint(earlier)
+            b.private_hints.append(hint)
+        return b
 
     async def start(
         self, text, mode=None, provider=None, decider=None, key=None, user=False, carry=None, typed=False, *, input_id=None
@@ -2885,8 +2963,11 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
+                # The offline local decider only scores risk/addressed rules; it cannot
+                # pick a numbered AX element choice (it has no vision or semantic ranker).
+                chooser = None if getattr(decider, "name", "") == "local" else decider
                 elements = self.elements if self.takes_tables else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+                resolver = Resolver(ax, grounder, self.ring.newest, chooser=chooser, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break
@@ -2933,6 +3014,11 @@ class Session:
         try:
             await agent.close()
         finally:
+            try:
+                summary = agent.summary()
+                print(f"live summary: {json.dumps(summary)}", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"live summary unavailable: {exc}", file=sys.stderr, flush=True)
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
@@ -2955,7 +3041,13 @@ class Session:
         self.ax_frame = reply.get("frame")
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
-        return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        elements = [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        # A full-screen client with no bound target replies with no app, no frame
+        # and no elements: return None so Live's Resolver jumps straight to the
+        # vision grounder instead of polling empty AX trees for 1.5 s per click.
+        if not elements and self.ax_app is None and self.ax_frame is None:
+            return None
+        return elements
 
     async def hit_query(self, x: int, y: int, frame) -> dict | None:
         """What the client's accessibility hit test finds at pixel (x, y) of

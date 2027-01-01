@@ -42,6 +42,7 @@ class PipProfile:
     t3: T3Settings = field(default_factory=T3Settings)
     memory: MemorySettings = field(default_factory=MemorySettings)
     workflows: tuple[Workflow, ...] = ()
+    visual_windows: bool = False
 
 
 def _table(data: object, section: str, allowed: set[str]) -> dict:
@@ -73,7 +74,7 @@ def load_profile(path: str | Path | None = None) -> PipProfile:
         data = _table(
             tomllib.load(stream),
             "profile",
-            {"name", "app", "aliases", "tts_backend", "tts_voice", "t3", "memory", "workflows"},
+            {"name", "app", "aliases", "tts_backend", "tts_voice", "t3", "memory", "workflows", "visual_windows"},
         )
     name = _string(data.get("name", "pip"), "assistant name", "[A-Za-z]{2,24}").lower()
     aliases = data.get("aliases", {})
@@ -105,6 +106,9 @@ def load_profile(path: str | Path | None = None) -> PipProfile:
     send_reports = t3.get("send_reports", False)
     if not isinstance(send_reports, bool):
         raise ValueError("t3.send_reports must be a boolean")
+    visual_windows = data.get("visual_windows", False)
+    if not isinstance(visual_windows, bool):
+        raise ValueError("visual_windows must be a boolean")
     return PipProfile(
         name=name,
         app=_process(data.get("app", "chrome")),
@@ -114,6 +118,7 @@ def load_profile(path: str | Path | None = None) -> PipProfile:
         t3=T3Settings(project, model, effort, send_reports),
         memory=parse_memory_settings(data.get("memory", {}), profile_path),
         workflows=parse_workflows(data.get("workflows", {}), aliases=targets),
+        visual_windows=visual_windows,
     )
 
 
@@ -132,6 +137,7 @@ if __name__ == "__main__":
                 "tts_backend": profile.tts_backend,
                 "workflows": len(profile.workflows),
                 "memory": profile.memory.enabled,
+                "visual_windows": profile.visual_windows,
             }
         )
     )

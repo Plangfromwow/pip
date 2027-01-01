@@ -14,6 +14,150 @@ if str(_ROOT) not in sys.path:
 import pip_win_actions as pwa
 
 
+class TestInferApp(unittest.TestCase):
+    def test_routing_hints_and_content(self):
+        windows = [("notepad", "Notes"), ("brave", "Mail"), ("chrome", "OpenRouter")]
+        for command, expected in [
+            ("Click on the open router tab", "chrome"),
+            ("In Notepad, type in Chrome", "notepad"),
+            ("Find this in notes app", "notepad"),
+            ("The Brave window has a title, says Mail.", "brave"),
+            ("Click on Settings", "brave"),
+            ("Type click on the OpenRouter tab", "brave"),
+            ("Find this in Firefox", None),
+            ("Refresh this", "brave"),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(pwa.infer_app(command, "brave", {"notes": "notepad"}, windows), expected)
+
+
+class TestWindowRouting(unittest.TestCase):
+    def test_report_utterances_and_natural_title_clarifications(self):
+        windows = [
+            ("brave", "Google AI Studio - Brave"),
+            ("brave", "Inbox - News - Brave"),
+        ]
+        # Initial utterances with visible title names route directly without literal tab/window.
+        for command, expected in [
+            ("Do you see the Google AI studio?", pwa.WindowRouting("googleaistudio", False)),
+            ("In Brave, do you see the Google AI studio?", pwa.WindowRouting("googleaistudio", False)),
+            ("In Google AI Studio, click run", pwa.WindowRouting("googleaistudio", False)),
+            ("Do you see the submit button?", pwa.WindowRouting(None, False)),
+            ("Type do you see the Google AI studio", pwa.WindowRouting(None, False)),
+            ("Type the title would say Google AI Studio", pwa.WindowRouting(None, False)),
+        ]:
+            with self.subTest(initial=command):
+                self.assertEqual(pwa.resolve_window_routing(command, "brave", windows), expected)
+
+        # Follow-up clarifications stay local and never blindly fuzzy-bind mistranscriptions.
+        for command, expected in [
+            ("The title would say Google AI Studio.", pwa.WindowRouting("googleaistudio", True)),
+            ("The Brave window has a title, says AI Studio.", pwa.WindowRouting("aistudio", True)),
+            ("Use the Google AI Studio.", pwa.WindowRouting("googleaistudio", True)),
+            ("That says Google AI Studio.", pwa.WindowRouting("googleaistudio", True)),
+            ("Google AI Studio.", pwa.WindowRouting("googleaistudio", True)),
+            ("Use the Kuva.ai studio.", pwa.WindowRouting(None, True)),
+            ("That's his Google AI studio.", pwa.WindowRouting(None, True)),
+            ("Use the Brave window.", pwa.WindowRouting(None, True)),
+            ("Refresh this", pwa.WindowRouting(None, False)),
+        ]:
+            with self.subTest(followup=command):
+                self.assertEqual(
+                    pwa.resolve_window_routing(command, "brave", windows, needs_window=True),
+                    expected,
+                )
+
+    def test_unmatched_browser_tab_hints_and_single_window(self):
+        one_window = [("brave", "Inbox - Brave")]
+        # Unmatched browser tab names return normalized tab_hint even with 1 window.
+        for command, expected in [
+            ("click the AI Studio tab", pwa.WindowRouting(None, True, "aistudio")),
+            ("in AI Studio, scroll down", pwa.WindowRouting(None, False, "aistudio")),
+            ("scroll down in AI Studio", pwa.WindowRouting(None, False, "aistudio")),
+            ("scroll down in the AI Studio tab", pwa.WindowRouting(None, False, "aistudio")),
+            ("In Brave, click the AI Studio tab", pwa.WindowRouting(None, True, "aistudio")),
+            ("In AI Studio, type hello", pwa.WindowRouting(None, False, "aistudio")),
+            # Generic actions, app names, dictation, UI controls, and unknown windows do not become tab_hint.
+            ("scroll down in Brave", pwa.WindowRouting(None, False, None)),
+            ("in Brave, scroll down", pwa.WindowRouting(None, False, None)),
+            ("scroll down in the sidebar", pwa.WindowRouting(None, False, None)),
+            ("scroll down in the submit button", pwa.WindowRouting(None, False, None)),
+            ("in the modal, scroll down", pwa.WindowRouting(None, False, None)),
+            ("scroll down in this tab", pwa.WindowRouting(None, False, None)),
+            ("scroll down in the AI Studio window", pwa.WindowRouting(None, True, None)),
+            ("in the missing window, scroll down", pwa.WindowRouting(None, True, None)),
+            ("switch to the AI Studio tab", pwa.WindowRouting(None, True, "aistudio")),
+            ("scroll down in Inbox", pwa.WindowRouting("inbox", False)),
+            ("click on the submit button", pwa.WindowRouting(None, False, None)),
+            ("type scroll down in AI Studio", pwa.WindowRouting(None, False, None)),
+            ("refresh this", pwa.WindowRouting(None, False, None)),
+        ]:
+            with self.subTest(single_window=command):
+                self.assertEqual(pwa.resolve_window_routing(command, "brave", one_window), expected)
+
+        # Clarification follow-ups populate tab_hint for unmatched browser tabs, not unknown windows.
+        for command, expected in [
+            ("AI Studio", pwa.WindowRouting(None, True, "aistudio")),
+            ("the AI Studio one", pwa.WindowRouting(None, True, "aistudio")),
+            ("the AI Studio tab", pwa.WindowRouting(None, True, "aistudio")),
+            ("use the AI Studio tab", pwa.WindowRouting(None, True, "aistudio")),
+            ("the title says AI Studio", pwa.WindowRouting(None, True, "aistudio")),
+            ("the unknown window", pwa.WindowRouting(None, True, None)),
+            ("use the unknown window", pwa.WindowRouting(None, True, None)),
+            ("the window title says AI Studio", pwa.WindowRouting(None, True, None)),
+            ("the Brave window has a title, says AI Studio", pwa.WindowRouting(None, True, None)),
+            ("the Brave tab", pwa.WindowRouting(None, True, None)),
+            ("scroll down", pwa.WindowRouting(None, False, None)),
+        ]:
+            with self.subTest(followup_unmatched=command):
+                self.assertEqual(
+                    pwa.resolve_window_routing(command, "brave", one_window, needs_window=True),
+                    expected,
+                )
+
+        # Visible window title match always prefers normal hint over tab_hint.
+        two_windows = [("brave", "Google AI Studio - Brave"), ("brave", "Inbox - Brave")]
+        self.assertEqual(
+            pwa.resolve_window_routing("click the AI Studio tab", "brave", two_windows),
+            pwa.WindowRouting("aistudio", False, None),
+        )
+        self.assertEqual(
+            pwa.resolve_window_routing("the AI Studio one", "brave", two_windows, needs_window=True),
+            pwa.WindowRouting("aistudio", True, None),
+        )
+        self.assertEqual(
+            pwa.window_hint("click the AI Studio tab", "brave", one_window),
+            None,
+        )
+        self.assertEqual(
+            pwa.window_hint("click the AI Studio tab", "brave", two_windows),
+            "aistudio",
+        )
+
+        # Non-browser apps never emit tab_hint.
+        notepad = [("notepad", "Notes - Notepad")]
+        self.assertEqual(
+            pwa.resolve_window_routing("AI Studio", "notepad", notepad, needs_window=True),
+            pwa.WindowRouting(None, False, None),
+        )
+        self.assertEqual(
+            pwa.resolve_window_routing("click the AI Studio tab", "notepad", notepad),
+            pwa.WindowRouting(None, False, None),
+        )
+
+    def test_infer_app_explicit_tab_phrases(self):
+        one_browser = [("notepad", "Notes"), ("brave", "Inbox - Brave")]
+        two_browsers = [("brave", "Inbox - Brave"), ("chrome", "Docs - Chrome")]
+        self.assertEqual(pwa.infer_app("click the AI Studio tab", "notepad", {}, one_browser), "brave")
+        self.assertEqual(pwa.infer_app("scroll down in the AI Studio tab", "notepad", {}, one_browser), "brave")
+        self.assertEqual(pwa.infer_app("in the AI Studio tab, scroll down", "notepad", {}, one_browser), "brave")
+        self.assertEqual(pwa.infer_app("click the AI Studio tab", "brave", {}, two_browsers), "brave")
+        self.assertIsNone(pwa.infer_app("click the AI Studio tab", "notepad", {}, two_browsers))
+        self.assertEqual(pwa.infer_app("scroll down in the Docs tab", "brave", {}, two_browsers), "chrome")
+        self.assertEqual(pwa.infer_app("scroll down in AI Studio", "chrome", {}, one_browser), "brave")
+        self.assertEqual(pwa.infer_app("in Inbox, scroll down", "chrome", {}, two_browsers), "brave")
+
+
 class TestParseSwitchApp(unittest.TestCase):
     def test_aliases_and_verbs(self) -> None:
         cases = [

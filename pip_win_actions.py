@@ -123,6 +123,15 @@ class LocalActionResult:
     succeeded: bool = True
 
 
+@dataclass(frozen=True)
+class WindowRouting:
+    """Local window-title routing result for ``voice_to_brain.py``."""
+
+    hint: str | None = None
+    clarification: bool = False
+    tab_hint: str | None = None
+
+
 # Friendly spoken app aliases -> lowercase Windows process stem (without .exe).
 APP_ALIASES: dict[str, str] = {
     "vs code": "code",
@@ -502,10 +511,13 @@ def get_foreground_process_name() -> str | None:
     if sys.platform != "win32":
         return None
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
+    return _window_process(user32, user32.GetForegroundWindow())
+
+
+def _window_process(user32, hwnd) -> str | None:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -520,7 +532,6 @@ def get_foreground_process_name() -> str | None:
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
-    hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return None
     pid = wintypes.DWORD(0)
@@ -545,6 +556,417 @@ def get_foreground_process_name() -> str | None:
     if stem.endswith(".exe"):
         stem = stem[:-4]
     return stem or None
+
+
+def open_app_windows() -> list[tuple[str, str]]:
+    """Local routing hints only. The native client still validates its binding."""
+    if sys.platform != "win32":
+        return []
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.IsIconic.argtypes = [wintypes.HWND]
+    user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    windows = []
+
+    @callback
+    def visit(hwnd, _):
+        if user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd):
+            title = ctypes.create_unicode_buffer(512)
+            if user.GetWindowTextW(hwnd, title, len(title)):
+                app = _window_process(user, hwnd)
+                if app:
+                    windows.append((app, title.value))
+        return True
+
+    return windows if user.EnumWindows(visit, 0) else []
+
+
+_BROWSERS = {"chrome", "brave", "msedge", "firefox", "opera", "vivaldi"}
+
+_DICTATION_START_RE = re.compile(r"^(?:type|write|paste|enter|dictate|search for)\b", re.IGNORECASE)
+_DICTATION_SPLIT_RE = re.compile(r"\b(?:type|write|paste|enter|dictate|search for)\b", re.IGNORECASE)
+
+_GENERIC_WINDOW_KEYS = frozenset(
+    {
+        "new",
+        "next",
+        "last",
+        "previous",
+        "prev",
+        "current",
+        "active",
+        "other",
+        "first",
+        "second",
+        "browser",
+        "window",
+        "tab",
+        "title",
+        "page",
+        "screen",
+        "one",
+        "it",
+        "this",
+        "that",
+    }
+)
+
+_BARE_ACTION_WORDS = frozenset(
+    {
+        "refresh",
+        "reload",
+        "scroll",
+        "click",
+        "open",
+        "close",
+        "back",
+        "forward",
+        "copy",
+        "paste",
+        "save",
+        "print",
+        "undo",
+        "redo",
+        "zoom",
+        "find",
+        "search",
+    }
+)
+
+_NOISE_TAB_PREFIX_WORDS = frozenset(
+    {
+        "his",
+        "her",
+        "their",
+        "your",
+        "our",
+        "its",
+        "this",
+        "that",
+        "these",
+        "those",
+        "here",
+        "there",
+        "please",
+        "yes",
+        "no",
+        "ok",
+        "okay",
+        "maybe",
+        "just",
+        "actually",
+        "sorry",
+    }
+)
+
+_EXPLICIT_SELECT_WINDOW_RE = re.compile(r"^(?:use|pick|select|choose|switch to|go to)\s+(?:the\s+)?(.+?)\s+(window|tab)$")
+_TITLE_CLARIFICATION_RE = re.compile(
+    r"^(?:the\s+)?(?:(?:[\w.-]+\s+){0,2}(window|tab)\s+)?title\s+"
+    r"(?:would\s+|should\s+|might\s+|will\s+)?(?:say|says|is|reads|has|contains)\s+(.+)$"
+)
+_WINDOW_CLARIFICATION_RE = re.compile(
+    r"^(?:the\s+)?(?:[\w.-]+\s+){0,2}(window|tab)\s+"
+    r"(?:(?:that|which)\s+)?(?:(?:has|with)\s+(?:a\s+)?title\s*[,;:-]*\s*)?"
+    r"(?:(?:that|which|it)\s+)?(?:would\s+|should\s+|might\s+|will\s+)?"
+    r"(?:say|says|is\s+called|is\s+named|is\s+titled|titled|named|called|reads|contains)\s+(.+)$"
+)
+_WINDOW_WITH_RE = re.compile(
+    r"^(?:the\s+)?(?:[\w.-]+\s+){0,2}(window|tab)\s+(?:with|having)\s+"
+    r"(?:(?:a|the)\s+title\s+)?(.+?)(?:\s+(?:in|as)\s+(?:the|its)\s+title)?$"
+)
+_NEEDED_SELECT_RE = re.compile(r"^(?:use|pick|select|choose)\s+(?:the\s+)?(.+)$")
+_NEEDED_SAYS_RE = re.compile(
+    r"^(?:it|that|this|the\s+one|one)(?:\s+(?:that|which))?\s+"
+    r"(?:(?:would\s+|should\s+|might\s+|will\s+)?(?:say|says|is|reads|has|contains)|with|called|named|titled)\s+(.+)$"
+)
+_NEEDED_COPULA_RE = re.compile(
+    r"^(?:it's|its|that's|thats)\s+(?:(?:the\s+)?one\s+)?(?:(?:called|named|titled|with)\s+)?(.+)$"
+)
+
+_COMMAND_WINDOW_NOUN_RE = re.compile(
+    r"^(?:(?:in|on|using)\s+[\w .-]+?,\s*)?"
+    r"(?:click(?:\s+on)?|select|switch\s+to|open|use|show(?:\s+me)?|go\s+to|look\s+at|check|(?:do\s+you\s+)?see|in|on)\s+(?:the\s+)?"
+    r"([\w .-]{2,80}?)\s+(tab|window)\b"
+)
+_COMMAND_PREFIX_TITLE_RE = re.compile(r"^(?:in|on|using)\s+(?:the\s+)?([\w .-]{2,80}?),")
+_COMMAND_TRAILING_IN_RE = re.compile(
+    r"^.+\s+(?:in|inside)\s+(?:the\s+)?([\w .-]{2,80}?)(?:\s+(tab|window))?$"
+)
+_COMMAND_INSPECT_TITLE_RE = re.compile(
+    r"^(?:(?:in|on|using)\s+[\w .-]+?,\s*)?"
+    r"(?:do\s+you\s+see|see|look\s+at|check|show\s+me)\s+(?:the\s+)?([\w .-]{2,80}?)$"
+)
+
+
+def _title_key(text: str) -> str:
+    return "".join(c for c in text.lower() if c.isalnum())
+
+
+def _window_candidates(raw: str) -> list[str]:
+    base = raw.strip(" \t\"'`.,;:-?!")
+    base = re.sub(r"\s+(?:in\s+(?:the|its)\s+title|in\s+it|on\s+it)$", "", base).strip(" \t\"'`.,;:-?!")
+    if not base:
+        return []
+    no_suffix = re.sub(r"\s+(?:window|tab|one)$", "", base).strip()
+    no_article = re.sub(r"^(?:the|my|a|an)\s+", "", base).strip()
+    both = re.sub(r"\s+(?:window|tab|one)$", "", no_article).strip()
+    seen: list[str] = []
+    for item in (base, no_suffix, no_article, both):
+        if item and item not in seen:
+            seen.append(item)
+    return seen
+
+
+# These are poor process names but common browser destinations.
+_UI_WORDS = _NOT_APP_WORDS - {"inbox", "chat", "messages", "drive"}
+
+
+def _match_window_key(
+    raw: str,
+    app: str,
+    norm_titles: list[str],
+    *,
+    min_len: int = 2,
+    reject_ui_words: bool = False,
+) -> str | None:
+    app_key = _title_key(app)
+    for candidate in _window_candidates(raw):
+        key = _title_key(candidate)
+        if len(key) < min_len or key in _GENERIC_WINDOW_KEYS or key == app_key:
+            continue
+        if reject_ui_words and candidate in _UI_WORDS:
+            continue
+        if any(key in title for title in norm_titles):
+            return key
+    return None
+
+
+def _tab_key(
+    raw: str,
+    *,
+    min_len: int = 2,
+    reject_ui_words: bool = False,
+) -> str | None:
+    base = raw.strip(" \t\"'`.,;:-?!")
+    base = re.sub(r"\s+(?:in\s+(?:the|its)\s+title|in\s+it|on\s+it)$", "", base).strip(" \t\"'`.,;:-?!")
+    if not base or re.search(r"\bwindow$", base):
+        return None
+    candidate = re.sub(r"^(?:the|my|a|an)\s+", "", base).strip()
+    candidate = re.sub(r"\s+(?:tab|one)$", "", candidate).strip()
+    if not candidate or "." in candidate:
+        return None
+    if "," in candidate or ";" in candidate:
+        return None
+    words = candidate.split()
+    if len(words) > 5:
+        return None
+    if words[0] in _NOISE_TAB_PREFIX_WORDS or words[0] in _BARE_ACTION_WORDS:
+        return None
+    if any(w in _TASKY_WORDS for w in words):
+        return None
+    key = _title_key(candidate)
+    if len(key) < min_len or key in _GENERIC_WINDOW_KEYS:
+        return None
+    if key in _BROWSERS or candidate in APP_ALIASES:
+        return None
+    if all(w in _UI_WORDS or w in _GENERIC_WINDOW_KEYS for w in words):
+        return None
+    if reject_ui_words and (candidate in _UI_WORDS or words[-1] in _UI_WORDS):
+        return None
+    return key
+
+
+def resolve_window_routing(
+    command: str,
+    app: str,
+    windows: list[tuple[str, str]],
+    *,
+    needs_window: bool = False,
+) -> WindowRouting:
+    """Resolve an explicit window hint, browser tab hint, or local title clarification.
+
+    Matches exact normalized substrings of visible titles for ``app`` first
+    (never fuzzy-binding mismatched words). For browser apps, unmatched tab
+    destinations may populate ``tab_hint`` for native browser-scoped lookup.
+    The native client still validates uniqueness and display scope.
+    """
+    raw = _POLITE_PREFIX.sub("", command.strip().replace("\u2019", "'")).strip()
+    raw = _POLITE_SUFFIX.sub("", raw).strip()
+    text = " ".join(raw.casefold().strip(" .?!").split())
+    if not text or _DICTATION_START_RE.match(text):
+        return WindowRouting()
+
+    titles = [title for process, title in windows if process == app]
+    norm_titles = [_title_key(title) for title in titles]
+    is_browser = app in _BROWSERS
+
+    match = _EXPLICIT_SELECT_WINDOW_RE.match(text)
+    if match:
+        target, noun = match[1], match[2]
+        hint = _match_window_key(target, app, norm_titles) if norm_titles else None
+        if hint is not None:
+            return WindowRouting(hint=hint, clarification=True)
+        tab_hint = _tab_key(target, reject_ui_words=True) if (is_browser and noun == "tab") else None
+        return WindowRouting(hint=None, clarification=True, tab_hint=tab_hint)
+
+    for pattern in (_TITLE_CLARIFICATION_RE, _WINDOW_CLARIFICATION_RE, _WINDOW_WITH_RE):
+        match = pattern.match(text)
+        if match:
+            noun, target = match[1], match[2]
+            hint = _match_window_key(target, app, norm_titles) if norm_titles else None
+            if hint is not None:
+                return WindowRouting(hint=hint, clarification=True)
+            tab_hint = _tab_key(target, reject_ui_words=True) if (is_browser and noun != "window") else None
+            return WindowRouting(hint=None, clarification=True, tab_hint=tab_hint)
+
+    if needs_window:
+        match = _NEEDED_SELECT_RE.match(text)
+        if match and not re.search(r"\b(?:and|then|to)\b", match[1]):
+            hint = _match_window_key(match[1], app, norm_titles) if norm_titles else None
+            if hint is not None:
+                return WindowRouting(hint=hint, clarification=True)
+            tab_hint = _tab_key(match[1], reject_ui_words=True) if is_browser else None
+            return WindowRouting(hint=None, clarification=True, tab_hint=tab_hint)
+        for pattern in (_NEEDED_SAYS_RE, _NEEDED_COPULA_RE):
+            match = pattern.match(text)
+            if match:
+                hint = _match_window_key(match[1], app, norm_titles) if norm_titles else None
+                if hint is not None:
+                    return WindowRouting(hint=hint, clarification=True)
+                tab_hint = _tab_key(match[1], reject_ui_words=True) if is_browser else None
+                return WindowRouting(hint=None, clarification=True, tab_hint=tab_hint)
+        first_word = text.split(None, 1)[0]
+        if first_word not in _BARE_ACTION_WORDS:
+            if norm_titles:
+                hint = _match_window_key(text, app, norm_titles)
+                if hint is not None:
+                    return WindowRouting(hint=hint, clarification=True)
+            if is_browser:
+                tab_hint = _tab_key(text, reject_ui_words=True)
+                if tab_hint is not None:
+                    return WindowRouting(hint=None, clarification=True, tab_hint=tab_hint)
+                if re.search(r"\b(?:window|tab)$", text):
+                    return WindowRouting(hint=None, clarification=True)
+
+    can_match_window = bool(norm_titles)
+    can_match_tab = is_browser and len(norm_titles) >= 1
+    routing_prefix = _DICTATION_SPLIT_RE.split(text, maxsplit=1)[0].strip()
+    if not routing_prefix:
+        return WindowRouting()
+
+    match = _COMMAND_WINDOW_NOUN_RE.match(routing_prefix)
+    if match:
+        target, noun = match[1], match[2]
+        if can_match_window:
+            hint = _match_window_key(target, app, norm_titles)
+            if hint is not None:
+                return WindowRouting(hint=hint)
+        if can_match_tab and noun == "tab":
+            tab_hint = _tab_key(target, reject_ui_words=True)
+            if tab_hint is not None:
+                # Native tab discovery already performs the selection. Do not
+                # send a second click to the planner for a selection-only turn.
+                only_select = match.end() == len(routing_prefix) == len(text) and bool(
+                    re.match(r"^(?:click|select|switch to|go to|use)\b", text)
+                    or re.match(r"^(?:in|on|using) [\w .-]+?,\s*click\b", text)
+                )
+                return WindowRouting(tab_hint=tab_hint, clarification=only_select)
+        if (is_browser or noun == "window") and _title_key(target) not in _GENERIC_WINDOW_KEYS | {_title_key(app)}:
+            return WindowRouting(clarification=True)
+        return WindowRouting()
+
+    for pattern in (_COMMAND_PREFIX_TITLE_RE, _COMMAND_INSPECT_TITLE_RE):
+        match = pattern.match(routing_prefix)
+        if match:
+            if can_match_window:
+                hint = _match_window_key(match[1], app, norm_titles, min_len=4, reject_ui_words=True)
+                if hint is not None:
+                    return WindowRouting(hint=hint)
+            if can_match_tab and pattern is _COMMAND_PREFIX_TITLE_RE:
+                tab_hint = _tab_key(match[1], min_len=4, reject_ui_words=True)
+                if tab_hint is not None:
+                    return WindowRouting(tab_hint=tab_hint)
+
+    match = _COMMAND_TRAILING_IN_RE.match(routing_prefix)
+    if match:
+        target, noun = match[1], match[2]
+        if can_match_window:
+            hint = _match_window_key(target, app, norm_titles, min_len=4, reject_ui_words=True)
+            if hint is not None:
+                return WindowRouting(hint=hint)
+        if can_match_tab and noun != "window":
+            tab_hint = _tab_key(target, min_len=4, reject_ui_words=True)
+            if tab_hint is not None:
+                return WindowRouting(tab_hint=tab_hint)
+        if noun and _title_key(target) not in _GENERIC_WINDOW_KEYS | {_title_key(app)}:
+            return WindowRouting(clarification=True)
+
+    return WindowRouting()
+
+
+def window_hint(
+    command: str,
+    app: str,
+    windows: list[tuple[str, str]],
+    *,
+    needs_window: bool = False,
+) -> str | None:
+    """Use only an explicitly named tab/window or title clarification, never arbitrary dictated text."""
+    return resolve_window_routing(command, app, windows, needs_window=needs_window).hint
+
+
+def infer_app(command: str, current: str, aliases: Mapping[str, str],
+              windows: list[tuple[str, str]]) -> str | None:
+    """Return None for ambiguous or unavailable targets. Never forward titles."""
+    apps = {app for app, _ in windows}
+    names = {**APP_ALIASES, **aliases}
+    text = _POLITE_PREFIX.sub("", command.casefold()).strip(" .?!")
+    # Only routing phrases count. "Type chrome" and "click Settings" are content.
+    if re.match(r"^(?:type|write|paste|enter|dictate|search for)\b", text):
+        return current
+    # Do not interpret words inside dictated content as a second destination.
+    text = re.split(r"\b(?:type|write|paste|enter|dictate|search for)\b", text, maxsplit=1)[0].strip()
+    matches = {
+        app for name, app in names.items()
+        if re.search(r"(?:^|\b(?:in|inside|using) (?:the )?)" + re.escape(name) + r"(?=$|,|:| please$| app\b)", text)
+        or re.match(r"(?:in|inside|using) (?:the )?" + re.escape(name) + r"\s", text)
+        or re.match(r"(?:use |pick |select |choose )?(?:the )?" + re.escape(name) + r" window\b", text)
+        or re.match(re.escape(name) + r" (?:click|show|find|open|refresh|scroll)\b", text)
+    }
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 and matches <= apps else None
+    # An app may be absent from the spoken phrase ("scroll down in AI Studio").
+    # Prefer a unique window title, then the current or only available browser.
+    destination = _COMMAND_PREFIX_TITLE_RE.match(text) or _COMMAND_TRAILING_IN_RE.match(text)
+    if destination and (current in _BROWSERS or current not in apps):
+        key = _tab_key(destination[1], min_len=4, reject_ui_words=True)
+        if key:
+            hits = {app for app, title in windows if app in _BROWSERS and key in _title_key(title)}
+            if hits:
+                return next(iter(hits)) if len(hits) == 1 else None
+            if current not in apps:
+                browsers = apps & _BROWSERS
+                return next(iter(browsers)) if len(browsers) == 1 else None
+    if not re.search(
+        r"\b(?:browser|webpage|website|address bar|browser tab)\b"
+        r"|\b(?:in|on|inside|click(?: on)?|select|switch to|use|pick|choose|open)\s+(?:the\s+)?[\w .-]+?\s+tab\b"
+        r"|\btab$",
+        text,
+    ):
+        return current
+    browsers = apps & _BROWSERS
+    tab = re.search(r"(?:click(?: on)?|select|switch to|open|in|inside) (?:the )?(.+?) tab$", text)
+    if tab:
+        key = re.sub(r"\W", "", tab[1])
+        hits = {app for app, title in windows if app in browsers and len(key) >= 4
+                and key in re.sub(r"\W", "", title.casefold())}
+        if hits:
+            return next(iter(hits)) if len(hits) == 1 else None
+    if current in browsers:
+        return current
+    return next(iter(browsers)) if len(browsers) == 1 else None
 
 
 def try_handle_local_command(

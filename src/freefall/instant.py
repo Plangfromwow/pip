@@ -127,12 +127,12 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$")
 _BROWSER_SCROLL = re.compile(r"scroll\s+(this|the|a|one|half(?:\s+a)?)\s+page\s+(up|down)")
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$")
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$")
-_SWITCH = re.compile(r"^switch\s+to\s+(.+)$", re.I)
+_SWITCH = re.compile(r"^(?:switch(?:\s+back)?|go\s+back|return|back)\s+to\s+(.+)$", re.I)
 # "switch to <these>" is not an app: it stays with the model. Any other name
 # no app or folder has goes to the planner too (Session.switch_fallback).
 _NOT_AN_APP = frozenset(
     {"tab", "tabs", "window", "windows", "mode", "theme", "view", "account", "profile", "desktop", "space", "screen"}
-    | {"page", "list", "grid", "column", "columns", "one", "other", "next", "previous", "last", "first"}
+    | {"page", "list", "grid", "column", "columns", "inbox", "one", "other", "next", "previous", "last", "first"}
     | {"incognito", "fullscreen", "full", "split", "dark", "light", "english", "language", "keyboard", "layout"}
     | {"drive", "background", "guide", "private", "dry-run", "it", "this", "that", "them", "him", "her"}
 )

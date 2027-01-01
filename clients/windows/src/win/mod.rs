@@ -2,6 +2,7 @@
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
 pub mod ax;
+pub(crate) mod browser_tabs;
 pub mod capture;
 pub mod draw_bridge;
 pub mod input;

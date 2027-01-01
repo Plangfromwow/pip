@@ -33,14 +33,22 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, TextIO
+from typing import Any, Callable, Iterable, TextIO
 
 import pip_confirm as pc
 import pip_report
+import pip_visual_windows as pvw
 from pip_memory import MemoryStore, is_memory_command
 from pip_profile import PipProfile, load_profile
 from pip_voice import PipVoice
-from pip_win_actions import ACTIVE_WINDOW_SENTINEL, parse_switch_app, try_handle_local_command
+from pip_win_actions import (
+    ACTIVE_WINDOW_SENTINEL,
+    infer_app,
+    open_app_windows,
+    parse_switch_app,
+    resolve_window_routing,
+    try_handle_local_command,
+)
 from pip_workflows import Workflow, lookup_workflow
 
 _REPO_ROOT = Path(__file__).resolve().parent
@@ -63,7 +71,16 @@ _SLEEP_PHRASES = (
 _QUIT_COMMANDS = {"exit", "stop"}
 _HANDOFF = re.compile(r"^(?:(?:send|pass)(?:\s+this)?\s+to|ask)\s+t\s*(?:3|three)\b[\s,:;]*(.*)$", re.I)
 
+# Only matches token counts the client prints. The Windows client does not
+# print them: the brain sends model.call usage only to clients advertising
+# activity.log (the macOS app), so these counts stay 0 unless a future
+# client starts emitting them.
 _TOKENS_RE = re.compile(r"\b(\d[\d,]*)\s*(?:tok|tokens?)\b", re.IGNORECASE)
+
+_TOKEN_REPORTING_UNAVAILABLE = (
+    "0 = unreported: Windows client does not advertise activity.log; "
+    "brain omits model.call token events (no token counts on client protocol)"
+)
 
 DRY_RUN_SEQUENCE = [
     "STATE asleep",
@@ -171,11 +188,102 @@ def clean_command_text(text: str) -> str | None:
     return text.strip()
 
 
+_FULLSCREEN_APPS = ("auto", "screen", "all")
+
+
+_BACKCHANNEL_PHRASES = frozenset({
+    "oof",
+    "ooh",
+    "oooh",
+    "nice",
+    "very nice",
+    "oh nice",
+    "cool",
+    "oh cool",
+    "very cool",
+    "whoa",
+    "woah",
+    "wow",
+    "hmm",
+    "hm",
+    "uh",
+    "um",
+    "uh huh",
+    "mm hm",
+    "mhm",
+    "mm",
+    "ah",
+    "oh",
+    "huh",
+    "yeah",
+    "yep",
+    "yup",
+    "ok",
+    "okay",
+    "all right",
+    "alright",
+    "thanks",
+    "thank you",
+    "haha",
+    "hahaha",
+    "lol",
+    "sweet",
+    "sick",
+    "neat",
+    "awesome",
+    "dope",
+    "damn",
+    "dang",
+    "welp",
+    "interesting",
+    "looking good",
+    "looks good",
+    "that s cool",
+    "thats cool",
+    "that s nice",
+    "thats nice",
+    "oh wow",
+    "oh boy",
+    "oh man",
+    "oh no",
+    "not bad",
+    "good job",
+})
+
+
+def is_backchannel_utterance(text: str) -> bool:
+    """Return True for casual spoken reactions/commentary ('oof', 'nice', 'oh cool')
+    that should be ignored instead of queued as desktop tasks."""
+    norm = normalize_transcript(text)
+    if not norm:
+        return True
+    # Explicit wake prefix ("hey pip ...") is never treated as passive chatter.
+    if _strip_wake_prefix_normalized(norm) is not None:
+        return False
+    if norm in _BACKCHANNEL_PHRASES:
+        return True
+    # Repeated single-word reactions like "nice nice" or "oof oof".
+    parts = norm.split()
+    if len(parts) == 2 and parts[0] == parts[1] and parts[0] in _BACKCHANNEL_PHRASES:
+        return True
+    return False
+
+
+def _is_fullscreen_drive(app: str | None, mode: str) -> bool:
+    """True for full-screen Drive: no --private app, matching pip_live."""
+    if mode != "drive":
+        return False
+    if app is None:
+        return True
+    name = app.strip()
+    return not name or name.lower() in _FULLSCREEN_APPS
+
+
 def build_client_command(
     client_exe: Path | str,
     *,
     port: int,
-    app: str,
+    app: str | None,
     text: str,
     auto_approve: bool = False,
     repaint_ms: int = DEFAULT_REPAINT_MS,
@@ -186,14 +294,17 @@ def build_client_command(
     seconds: int = 120,
 ) -> list[str]:
     """Build the single-shot freefall-windows CLI invocation for one heard command."""
+    fullscreen_drive = _is_fullscreen_drive(app, mode)
     cmd = [
         str(client_exe),
         "--brain",
         f"ws://127.0.0.1:{port}/v1/session",
         "--mode",
         mode,
-        "--private",
-        app,
+    ]
+    if not fullscreen_drive:
+        cmd.extend(["--private", app if app is not None else ""])
+    cmd.extend([
         "--text",
         text,
         "--seconds",
@@ -201,10 +312,10 @@ def build_client_command(
         "--repaint-ms",
         str(repaint_ms),
         "--yes",
-    ]
+    ])
     if display is not None:
         cmd.extend(["--display", str(display)])
-    if window is not None:
+    if window is not None and not fullscreen_drive:
         cmd.extend(["--window", window])
     if max_edge is not None:
         cmd.extend(["--max-edge", str(max_edge)])
@@ -217,7 +328,7 @@ def build_persistent_client_command(
     client_exe: Path | str,
     *,
     port: int,
-    app: str,
+    app: str | None,
     auto_approve: bool = False,
     repaint_ms: int = DEFAULT_REPAINT_MS,
     max_edge: int | None = DEFAULT_MAX_EDGE,
@@ -227,24 +338,27 @@ def build_persistent_client_command(
     seconds: int = 120,
 ) -> list[str]:
     """Build the persistent warm ``freefall-windows --stdin`` CLI invocation."""
+    fullscreen_drive = _is_fullscreen_drive(app, mode)
     cmd = [
         str(client_exe),
         "--brain",
         f"ws://127.0.0.1:{port}/v1/session",
         "--mode",
         mode,
-        "--private",
-        app,
+    ]
+    if not fullscreen_drive:
+        cmd.extend(["--private", app if app is not None else ""])
+    cmd.extend([
         "--stdin",
         "--seconds",
         str(seconds),
         "--repaint-ms",
         str(repaint_ms),
         "--yes",
-    ]
+    ])
     if display is not None:
         cmd.extend(["--display", str(display)])
-    if window is not None:
+    if window is not None and not fullscreen_drive:
         cmd.extend(["--window", window])
     if max_edge is not None:
         cmd.extend(["--max-edge", str(max_edge)])
@@ -287,6 +401,35 @@ class _Target:
     app: str
     window: str | None
     display: int | None
+    hint: str | None = None
+
+
+@dataclass(frozen=True)
+class _Unsent:
+    """One desktop request that never reached a ready client."""
+    text: str
+    expires: float
+
+
+@dataclass(frozen=True)
+class _VisualPending:
+    """A descriptive window request waiting for explicit user consent."""
+    app: str
+    query: str
+    unsent: _Unsent | None
+    selecting: bool
+    expires: float
+
+
+@dataclass(frozen=True)
+class _VisualJob:
+    """One in-flight visual preview capture + selection attempt."""
+    generation: int
+    app: str
+    query: str
+    unsent: _Unsent | None
+    selecting: bool
+    cancel_event: threading.Event
 
 
 @dataclass(frozen=True)
@@ -296,6 +439,7 @@ class _Work:
     announce_on_ready: str | None = None
     workflow: Workflow | None = None
     step: int = 0
+    unsent: _Unsent | None = None  # startup only, never retained after READY
 
 
 @dataclass(frozen=True)
@@ -313,8 +457,10 @@ class _PersistentClient:
         on_output: Callable[[str], bool],
         *,
         workflows: bool = False,
+        hint: str | None = None,
     ) -> None:
         self.cmd = cmd
+        self._hint = hint
         self._verify_token = secrets.token_hex(16) if workflows else None
         self._on_output = on_output
         self._proc: subprocess.Popen[str] | None = None
@@ -337,6 +483,9 @@ class _PersistentClient:
             if self._closed.is_set() or self._proc is not None:
                 return
             env = os.environ.copy()
+            env.pop("PIP_WINDOW_HINT", None)
+            if self._hint:
+                env["PIP_WINDOW_HINT"] = self._hint
             env.pop("PIP_VERIFY_TOKEN", None)
             if self._verify_token:
                 env["PIP_VERIFY_TOKEN"] = self._verify_token
@@ -381,11 +530,11 @@ class _PersistentClient:
             self._lines.put(None)
 
     def wait_ready(self, timeout_s: float = 15.0) -> tuple[bool, str]:
-        if not self.alive:
-            return False, "; ".join(self._startup_lines[-3:]) or "client not running"
         deadline = time.monotonic() + timeout_s
         while not self._ready.is_set():
-            if not self.alive:
+            # Process exit can precede the reader draining the binding error.
+            # Wait for EOF so the bridge can distinguish ambiguous windows.
+            if self._eof.is_set() or self._closed.is_set() or self._proc is None:
                 return False, "; ".join(self._startup_lines[-3:]) or "client exited before READY"
             if time.monotonic() >= deadline:
                 return False, "timed out waiting for client READY"
@@ -509,6 +658,13 @@ class VoiceToBrain:
         emit_overlay: bool = False,
         dry_run: bool = False,
         report_dry_run: bool | None = None,
+        auto_app: bool = False,
+        auto_window: bool = False,
+        visual_windows: bool | None = None,
+        vision_provider_spec: str | None = None,
+        visual_consent: bool = False,
+        preview_fetcher: Callable[..., pvw.PreviewBatch] | None = None,
+        visual_selector: Callable[..., pvw.VisualChoice] | None = None,
         persistent: bool = True,
         repaint_ms: int = DEFAULT_REPAINT_MS,
         max_edge: int | None = DEFAULT_MAX_EDGE,
@@ -523,7 +679,10 @@ class VoiceToBrain:
         self.profile = profile or PipProfile()
         self._memory = MemoryStore(self.profile.memory)
         self._deferred_warm = False
-        self.app = app or self.profile.app
+        if mode == "drive" and _is_fullscreen_drive(app, mode):
+            self.app = "auto"
+        else:
+            self.app = app or self.profile.app
         self.port = port
         self.show_tokens = show_tokens
         self.auto_approve = auto_approve
@@ -538,6 +697,21 @@ class VoiceToBrain:
         self.mode = mode
         self.display = display
         self.window = window
+        self.auto_app = auto_app and not window and mode == "background" and not dry_run
+        self.auto_window = (auto_window or self.auto_app) and persistent and not window and mode == "background" and not dry_run
+        want_visual = self.profile.visual_windows if visual_windows is None else bool(visual_windows)
+        self.visual_windows = want_visual and self.auto_window
+        self._vision_provider_spec = vision_provider_spec
+        self._visual_preconsented = bool(visual_consent)
+        self._visual_consent = self._visual_preconsented
+        self._preview_fetcher = preview_fetcher
+        self._visual_selector = visual_selector
+        self._visual_pending: _VisualPending | None = None
+        self._visual_job: _VisualJob | None = None
+        self._vision_provider: Any = None
+        self._vision_provider_loaded = False
+        self._needs_window = False
+        self._unsent: _Unsent | None = None
         self.voice = voice
         self.out = sys.stdout if out is None else out
         self.err = sys.stderr if err is None else err
@@ -557,6 +731,7 @@ class VoiceToBrain:
         self._cmd_queue: queue.Queue[_Work | None] = queue.Queue()
         self._cmd_worker: threading.Thread | None = None
         self._cmd_spoke = False
+        self._cmd_emitted_say = False
 
     def _emit(self, line: str, *, record: bool = True) -> None:
         """Write an overlay protocol line to stdout immediately when enabled."""
@@ -600,13 +775,29 @@ class VoiceToBrain:
             finally:
                 self._cmd_queue.task_done()
 
-    def _select_target(self, announce_on_ready: str | None = None) -> None:
+    def _command_busy(self) -> bool:
+        """True when a real command (not just a warm-up) is active or queued."""
+        with self._cmd_queue.mutex:
+            return self._cmd_queue.unfinished_tasks > 0 and (
+                (self._active is not None and self._active.text is not None)
+                or any(item is not None and item.text is not None for item in self._cmd_queue.queue)
+            )
+
+    def _wake_target(self) -> None:
+        if self.auto_app or self.auto_window:
+            self._deferred_warm = True
+        else:
+            self._select_target()
+
+    def _select_target(
+        self, announce_on_ready: str | None = None, *, hint: str | None = None, unsent: _Unsent | None = None,
+    ) -> None:
         self._deferred_warm = False
         self._generation += 1
-        self._target = _Target(self._generation, self.app, self.window, self.display)
+        self._target = _Target(self._generation, self.app, self.window, self.display, hint)
         if self.persistent and not self.dry_run and self._client is None:
             self._ensure_worker()
-            self._cmd_queue.put(_Work(self._target, announce_on_ready=announce_on_ready))
+            self._cmd_queue.put(_Work(self._target, announce_on_ready=announce_on_ready, unsent=unsent))
 
     def _current(self, work: _Work) -> bool:
         return self.awake and not self.quit and self._target is work.target
@@ -649,7 +840,8 @@ class VoiceToBrain:
         # The worker owns process startup and READY. The input thread can
         # revoke the binding even while Popen or wait_ready is blocked.
         client = _PersistentClient(
-            self._client_command(work), self._output_handler(work), workflows=bool(self.profile.workflows)
+            self._client_command(work), self._output_handler(work), workflows=bool(self.profile.workflows),
+            hint=work.target.hint,
         )
         with self._state:
             if not self._current(work):
@@ -665,16 +857,18 @@ class VoiceToBrain:
             if self._client is client:
                 self._active = None
                 if not ok or not client.alive:
-                    self._binding_failed(error or "client exited during startup")
+                    self._binding_failed(error or "client exited during startup", unsent=work.unsent if not ok else None)
                 elif work.announce_on_ready:
                     self._handle_overlay_event(f"SAY {work.announce_on_ready}")
                     self._emit("STATE awake done")
 
     def _handle_overlay_event(self, overlay_line: str) -> None:
         self._emit(overlay_line)
-        if overlay_line.startswith("SAY ") and self.voice is not None:
-            self._cmd_spoke = True
-            self.voice.speak(overlay_line[4:].strip(), interrupt=True)
+        if overlay_line.startswith("SAY "):
+            self._cmd_emitted_say = True
+            if self.voice is not None:
+                self._cmd_spoke = True
+                self.voice.speak(overlay_line[4:].strip(), interrupt=True)
 
     def _handle_client_control(self, line: str) -> bool:
         pending = pc.parse_overlay_confirm(line)
@@ -713,7 +907,17 @@ class VoiceToBrain:
         if (cleared := self._confirm.clear()) is not None:
             self._emit(pc.format_confirm_clear_overlay(cleared.confirm_id))
 
+    def _cancel_visual(self, *, clear_pending: bool = True) -> None:
+        if clear_pending:
+            self._visual_pending = None
+        job, self._visual_job = self._visual_job, None
+        if job is not None:
+            job.cancel_event.set()
+
     def _invalidate(self, *, cancel: bool = False) -> None:
+        self._cancel_visual()
+        self._needs_window = False
+        self._unsent = None
         # Exactly one worker serializes tasks. Revoke queued work by identity
         # before any shutdown I/O, even when the next target has the same name.
         self._target = None
@@ -734,8 +938,17 @@ class VoiceToBrain:
             threading.Thread(target=client.close, name="freefall-client-close", daemon=False).start()
         self._active = None
 
-    def _binding_failed(self, detail: str) -> None:
+    def _binding_failed(self, detail: str, *, unsent: _Unsent | None = None) -> None:
         self._invalidate()
+        if self.auto_window and ("multiple visible windows" in detail or "no matching spoken window" in detail):
+            self._needs_window = True
+            self._unsent = unsent
+            self._warn(f"[brain] {detail}. Waiting for clarification.")
+            self._emit("STATE heard failed")
+            self._private_reply(
+                f'Which {self.app} window? Say part of the window or tab name, like "AI Studio", or say "cancel".'
+            )
+            return
         self._warn(f"[brain] {detail}. Select a target again or wake Pip to retry.")
         self._emit("STATE heard failed")
 
@@ -750,7 +963,7 @@ class VoiceToBrain:
         else:
             self._say(
                 f"[tokens] {reason}: {self.session_commands} {cmd_word} sent to brain "
-                f"(check brain log for exact agy token counts)"
+                f"(token counts are not reported by the Windows client protocol)"
             )
 
     def handle_line(self, raw: str) -> None:
@@ -766,6 +979,7 @@ class VoiceToBrain:
         if line.upper() == "QUIT":
             self.quit = True
             self.awake = False
+            self._visual_consent = self._visual_preconsented
             self._invalidate()
             if self.voice is not None:
                 self.voice.stop()
@@ -804,17 +1018,18 @@ class VoiceToBrain:
             if kind_l in ("awake", "listening"):
                 if not self.awake:
                     self.awake = True
-                    self._say("[voice] awake (warming persistent client...)")
+                    self._say("[voice] awake")
                     if self.voice is not None:
                         self.voice.stop()
                         self.voice.play_earcon("wake")
                         self.voice.warm_phrases(background=True)
-                    self._select_target()
+                    self._wake_target()
                     self._emit_usage()
                 return
 
             if kind_l == "asleep":
                 if self.awake:
+                    self._visual_consent = self._visual_preconsented
                     self._invalidate()
                     if self.voice is not None:
                         self.voice.stop()
@@ -890,8 +1105,13 @@ class VoiceToBrain:
             "awake": self.awake,
             "session_commands": self.session_commands,
             "session_tokens": self.session_tokens,
-            "dry_run": self._report_dry_run,
+            "dry_run": self.dry_run,
+            "report_dry_run": self._report_dry_run,
         }
+        if self.session_tokens == 0:
+            context["session_tokens_note"] = _TOKEN_REPORTING_UNAVAILABLE
+        if brain_log := os.environ.get("FREEFALL_BRAIN_LOG"):
+            context["brain_log"] = brain_log
         self._events.record("report_trigger", note or "(no note)")
         md_path, jsonl_path = pip_report.write_report_bundle(
             self._events.snapshot(),
@@ -1009,25 +1229,40 @@ class VoiceToBrain:
                 return
             self.awake = True
             self._emit("STATE awake")
-            self._say("[voice] awake (warming persistent client...)")
+            self._say("[voice] awake")
             if self.voice is not None:
                 self.voice.stop()
                 self.voice.play_earcon("wake")
                 self.voice.warm_phrases(background=True)
-            self._select_target()
+            self._wake_target()
             self._emit_usage()
             if not remainder:
                 return
 
-        if pc.is_mid_task_cancel(text):
+        # The voice listener can also send QUIT after "stop". Act on the
+        # transcript immediately while a task is in flight.
+        stop_active = normalize_transcript(text) == "stop" and self._cmd_queue.unfinished_tasks > 0
+        if pc.is_mid_task_cancel(text) or stop_active:
             if self._handoff is not None:
                 self._handoff = None
                 self._handle_overlay_event("SAY Cancelled T3 handoff.")
+                return
+            if self._visual_pending is not None or self._visual_job is not None:
+                self._cancel_visual()
+                self._needs_window = False
+                self._unsent = None
+                if self.voice is not None:
+                    self.voice.stop()
+                    self.voice.play_earcon("error")
+                self._say("[visual] cancelled window preview check")
+                self._emit("STATE awake cancelled")
                 return
             had_target = self._target is not None
             self._invalidate(cancel=True)
             if had_target:
                 self._select_target()
+            elif self.auto_window:
+                self._deferred_warm = True
             if self.voice is not None:
                 self.voice.stop()
                 self.voice.play_earcon("error")
@@ -1066,18 +1301,59 @@ class VoiceToBrain:
         if command and self._handle_handoff(command):
             return
 
-        # Never turn a late confirmation reply into a task, or let a transcript
-        # impersonate a control line on the client's shared stdin protocol.
+        if self._visual_pending is not None:
+            pending_v = self._visual_pending
+            if time.monotonic() >= pending_v.expires:
+                self._visual_pending = None
+            elif not switch:
+                decision = pc.classify_confirm_reply(text)
+                if decision == "approve":
+                    self._visual_pending = None
+                    self._visual_consent = True
+                    with self._cmd_queue.mutex:
+                        busy = self._cmd_queue.unfinished_tasks > 0
+                    if busy:
+                        self._private_reply("Finish or cancel the current task before checking window previews.")
+                        return
+                    self._start_visual_discovery(
+                        pending_v.app,
+                        pending_v.query,
+                        unsent=pending_v.unsent,
+                        selecting=pending_v.selecting,
+                    )
+                    return
+                if decision == "deny":
+                    self._visual_pending = None
+                    self._visual_consent = False
+                    self._needs_window = True
+                    if pending_v.unsent is not None and time.monotonic() < pending_v.unsent.expires:
+                        self._unsent = pending_v.unsent
+                    self._private_reply(
+                        f'Okay, skipping window previews. Say part of the {pending_v.app} window or tab name, or say "cancel".'
+                    )
+                    return
+                # Any other phrase (e.g., a window/tab name) clears the consent prompt and routes normally.
+                self._visual_pending = None
+
+        # Never turn a late confirmation reply or casual verbal reaction ("oof",
+        # "nice", "oh cool") into a task, or let a transcript impersonate a
+        # control line on the client's shared stdin protocol.
         if not command or pc.classify_confirm_reply(text) is not None:
+            return
+        if is_backchannel_utterance(text):
+            self._say(f"[voice] ignored backchannel: {text}")
             return
         if re.fullmatch(r"(?i)(?:quit|exit|cancel_task|(?:approve|deny)\s+.+)", command):
             return
 
-        if switch:
+        # A private rebind does not bring the window forward. In full-screen
+        # Drive leave the client warm and send the spoken switch to Drive.
+        drive_switch = switch and _is_fullscreen_drive(self.app, self.mode)
+        if switch and not drive_switch:
             self._invalidate()
             if self.voice is not None:
                 self.voice.stop()
-        local = try_handle_local_command(command, dry_run=self.dry_run, aliases=self.profile.aliases)
+        local = None if drive_switch else try_handle_local_command(command, dry_run=self.dry_run, aliases=self.profile.aliases)
         if local is not None:
             if local.kind == "switch_app":
                 # Even "follow active window" within the same app needs a new
@@ -1107,6 +1383,107 @@ class VoiceToBrain:
         if workflow and not self.persistent:
             self._private_reply("Workflows need a persistent app binding. Restart without OneShot.")
             return
+        resumed = False
+        if (self.auto_app or self.auto_window) and not workflow:
+            if normalize_transcript(command) in {"all right", "alright", "okay", "ok", "thanks", "thank you"}:
+                self._emit("STATE awake")
+                return
+            windows = open_app_windows()
+            app = infer_app(command, self.app, self.profile.aliases, windows) if self.auto_app else self.app
+            routing = None
+            if app is None and self._needs_window and self.auto_window:
+                fallback = resolve_window_routing(command, self.app, windows, needs_window=True)
+                if fallback.clarification and (fallback.hint or fallback.tab_hint):
+                    app = self.app
+                    routing = fallback
+            if app is None:
+                self._private_reply("Which open app should I use? Say switch to followed by its name.")
+                return
+            if self.auto_window:
+                if routing is None:
+                    routing = resolve_window_routing(command, app, windows, needs_window=self._needs_window)
+                # The prefix cannot match a normalized title on older clients.
+                hint = f"tab:{routing.tab_hint}" if routing.tab_hint else routing.hint
+                selecting = routing.clarification
+            else:
+                hint, selecting = None, False
+            if self._visual_job is not None:
+                self._cancel_visual()
+            pending = self._unsent if app == self.app else None
+            if pending and time.monotonic() >= pending.expires:
+                self._unsent = pending = None
+            repeat = pending and normalize_transcript(command) == normalize_transcript(pending.text)
+            if (
+                not hint
+                and self.visual_windows
+                and app == self.app
+                and not self._needs_window
+                and not self._deferred_warm
+                and pvw.is_descriptive_window_request(command, app, needs_window=False)
+            ):
+                with self._cmd_queue.mutex:
+                    busy = self._cmd_queue.unfinished_tasks > 0
+                if busy:
+                    self._private_reply("Finish or cancel the current task before changing apps.")
+                    return
+                sel_only = pvw.is_selection_only_request(command, needs_window=False)
+                unsent_req = None if sel_only else _Unsent(command, time.monotonic() + 30)
+                self._request_visual_discovery(app, command, unsent=unsent_req, selecting=sel_only)
+                return
+            if app != self.app or self._needs_window or hint or selecting or self._deferred_warm:
+                # Include work already dequeued but waiting for the state lock.
+                with self._cmd_queue.mutex:
+                    busy = self._cmd_queue.unfinished_tasks > 0
+                if busy:
+                    self._private_reply("Finish or cancel the current task before changing apps.")
+                    return
+                if not hint and (selecting or (self._needs_window and app == self.app and not repeat)):
+                    if self.visual_windows and pvw.is_descriptive_window_request(
+                        command, app, needs_window=self._needs_window
+                    ):
+                        self._request_visual_discovery(
+                            app,
+                            command,
+                            unsent=pending,
+                            selecting=True,
+                        )
+                        return
+                    if not self._needs_window or self.app != app:
+                        self._invalidate()
+                        self.app = app
+                        self._needs_window = True
+                    self._private_reply("I couldn't identify that window or tab. Try another name or say cancel.")
+                    return
+                if (
+                    not hint
+                    and not selecting
+                    and self.visual_windows
+                    and pvw.is_descriptive_window_request(command, app, needs_window=self._needs_window)
+                ):
+                    sel_only = pvw.is_selection_only_request(command, needs_window=self._needs_window)
+                    unsent_req = pending if (sel_only and pending) else (
+                        None if sel_only else _Unsent(command, time.monotonic() + 30)
+                    )
+                    self._request_visual_discovery(
+                        app,
+                        command,
+                        unsent=unsent_req,
+                        selecting=sel_only,
+                    )
+                    return
+                if selecting and pending:
+                    command = pending.text
+                    resumed = True
+                self._invalidate()
+                self.app = app
+                self._say(f"[local] selected {app}")
+                if selecting and not resumed:
+                    self._select_target("Window selected.", hint=hint)
+                    return
+                # Preserve only the first task waiting on this startup. A late
+                # failure after READY can never make an executed action eligible.
+                unsent = pending if resumed else _Unsent(command, time.monotonic() + 30)
+                self._select_target(hint=hint, unsent=unsent)
         if self._deferred_warm:
             self._select_target()
         if self._target is None:
@@ -1118,15 +1495,239 @@ class VoiceToBrain:
             self._private_reply(f"Dry run: {len(workflow.steps)} steps in {workflow.app}. Nothing sent.")
             return
         work = _Work(self._target, workflow.steps[0] if workflow else command, workflow=workflow)
-        self.session_commands += 1
+        if not resumed:
+            self.session_commands += 1
         self._emit_usage()
         if self.dry_run:
             suffix = f"  << {command!r}" if self.persistent else ""
             self._say(f"[dry-run] {subprocess.list2cmdline(self._client_command(work))}{suffix}")
             return
 
+        busy = self._command_busy()
         self._ensure_worker()
         self._cmd_queue.put(work)
+        if busy:
+            self._say("[brain] busy: queued behind current task")
+            self._private_reply("Still working on the current task — queued that next.")
+
+    def _request_visual_discovery(
+        self,
+        app: str,
+        query: str,
+        *,
+        unsent: _Unsent | None,
+        selecting: bool,
+    ) -> None:
+        self._cancel_visual()
+        if not self._visual_consent:
+            self._visual_pending = _VisualPending(
+                app=app,
+                query=query,
+                unsent=unsent,
+                selecting=selecting,
+                expires=time.monotonic() + 30.0,
+            )
+            self._needs_window = True
+            if unsent is not None and time.monotonic() < unsent.expires:
+                self._unsent = unsent
+            self._private_reply(
+                f'I can check small previews of your open {app} windows with your configured vision model '
+                f'to find that. Say "allow" to check previews, or say a window or tab name or "cancel".'
+            )
+            if self.voice is not None:
+                self.voice.play_earcon("confirm")
+            return
+        self._start_visual_discovery(app, query, unsent=unsent, selecting=selecting)
+
+    def _start_visual_discovery(
+        self,
+        app: str,
+        query: str,
+        *,
+        unsent: _Unsent | None,
+        selecting: bool,
+    ) -> None:
+        if self._visual_selector is None and not self._vision_provider_spec:
+            self._needs_window = True
+            if unsent is not None and time.monotonic() < unsent.expires:
+                self._unsent = unsent
+            self._private_reply(
+                f'Visual window preview has no configured vision provider. Say part of the {app} window or tab name, or say "cancel".'
+            )
+            return
+        self._cancel_visual()
+        self.app = app
+        self._needs_window = True
+        if unsent is not None and time.monotonic() < unsent.expires:
+            self._unsent = unsent
+        job = _VisualJob(
+            generation=self._generation,
+            app=app,
+            query=query,
+            unsent=unsent,
+            selecting=selecting,
+            cancel_event=threading.Event(),
+        )
+        self._visual_job = job
+        self._events.record("visual_start", f"app={app}")
+        self._private_reply(f"Checking {app} window previews...")
+        thread = threading.Thread(
+            target=self._run_visual_job,
+            args=(job,),
+            name="pip-visual-window-discovery",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except RuntimeError:
+            self._visual_job = None
+            self._private_reply(
+                f'Couldn\'t check {app} window previews. Say part of the window or tab name, or say "cancel".'
+            )
+
+    def _get_vision_provider(self) -> Any:
+        if self._vision_provider_loaded:
+            return self._vision_provider
+        self._vision_provider_loaded = True
+        if not self._vision_provider_spec:
+            return None
+        try:
+            self._vision_provider = pvw.load_configured_vision_provider(self._vision_provider_spec)
+        except Exception:
+            self._vision_provider = None
+        return self._vision_provider
+
+    def _run_visual_job(self, job: _VisualJob) -> None:
+        t0 = time.perf_counter()
+        try:
+            if job.cancel_event.is_set():
+                result = pvw.VisualChoice(status="cancelled")
+                eligible = 0
+                truncated = False
+            else:
+                if self._preview_fetcher is not None:
+                    batch = self._preview_fetcher(
+                        app=job.app,
+                        display=self.display,
+                        cancel_event=job.cancel_event,
+                    )
+                else:
+                    batch = pvw.capture_previews_subprocess(
+                        self.client_exe,
+                        app=job.app,
+                        display=self.display,
+                        cancel_event=job.cancel_event,
+                    )
+                eligible = batch.total_eligible
+                truncated = batch.truncated
+                if job.cancel_event.is_set():
+                    result = pvw.VisualChoice(status="cancelled")
+                elif self._visual_selector is not None:
+                    result = self._visual_selector(
+                        job.query,
+                        batch,
+                        cancel_event=job.cancel_event,
+                    )
+                else:
+                    provider = self._get_vision_provider()
+                    result = pvw.select_window_visually(
+                        job.query,
+                        batch,
+                        provider=provider,
+                        cancel_event=job.cancel_event,
+                    )
+        except InterruptedError:
+            result = pvw.VisualChoice(status="cancelled")
+            eligible = 0
+            truncated = False
+        except TimeoutError:
+            result = pvw.VisualChoice(status="timeout", message="preview capture timed out")
+            eligible = 0
+            truncated = False
+        except Exception:
+            result = pvw.VisualChoice(status="error", message="preview capture failed")
+            eligible = 0
+            truncated = False
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._state:
+            if (
+                self._visual_job is not job
+                or not self.awake
+                or self.quit
+                or job.cancel_event.is_set()
+                or self.app != job.app
+            ):
+                return
+            self._visual_job = None
+            # Log only safe counters/status — never previews, base64, titles, or model JSON.
+            self._events.record(
+                "visual_done",
+                f"status={result.status} eligible={eligible} truncated={truncated} elapsed_ms={elapsed_ms:.0f}",
+                status=result.status,
+                eligible=eligible,
+                truncated=truncated,
+                elapsed_ms=round(elapsed_ms, 1),
+            )
+            if result.status == "cancelled":
+                return
+            if result.status == "selected" and result.candidate is not None:
+                with self._cmd_queue.mutex:
+                    busy = self._cmd_queue.unfinished_tasks > 0
+                if busy:
+                    self._private_reply("Finish or cancel the current task before changing apps.")
+                    return
+                try:
+                    hint = pvw.format_hwnd_hint(result.candidate)
+                except ValueError:
+                    self._visual_failed(job, "abstain", truncated=truncated)
+                    return
+                unsent = job.unsent
+                resume_text = None
+                if unsent is not None and time.monotonic() < unsent.expires:
+                    resume_text = unsent.text
+                self._invalidate()
+                self.app = job.app
+                self._say(f"[visual] selected {job.app} confidence={result.confidence} ({elapsed_ms:.0f} ms)")
+                if resume_text is None:
+                    self._select_target("Window selected.", hint=hint)
+                    return
+                self._select_target(hint=hint, unsent=unsent)
+                if self._target is None:
+                    return
+                work = _Work(self._target, resume_text)
+                if not job.selecting:
+                    self.session_commands += 1
+                    self._emit_usage()
+                self._ensure_worker()
+                self._cmd_queue.put(work)
+                return
+            self._visual_failed(job, result.status, truncated=truncated)
+
+    def _visual_failed(self, job: _VisualJob, status: str, *, truncated: bool = False) -> None:
+        self._needs_window = True
+        if job.unsent is not None and time.monotonic() < job.unsent.expires:
+            self._unsent = job.unsent
+        else:
+            self._unsent = None
+        if status == "timeout":
+            msg = f'Checking {job.app} window previews timed out. Say part of the window or tab name, or say "cancel".'
+        elif status == "unavailable":
+            msg = f'Visual window preview isn\'t available right now. Say part of the {job.app} window or tab name, or say "cancel".'
+        elif status == "error":
+            msg = f'Couldn\'t check {job.app} window previews. Say part of the window or tab name, or say "cancel".'
+        elif truncated:
+            msg = (
+                f'I checked the first few {job.app} windows and couldn\'t tell which one you meant. '
+                f'Say part of the window or tab name, or say "cancel".'
+            )
+        else:
+            msg = (
+                f'I couldn\'t tell which {job.app} window you meant. '
+                f'Say part of the window or tab name, or say "cancel".'
+            )
+        self._emit("STATE heard failed")
+        self._private_reply(msg)
 
     def _execute_command(self, work: _Work) -> None:
         # Keep a workflow in one queue slot. Every step has its own identity
@@ -1151,6 +1752,7 @@ class VoiceToBrain:
                 self._emit("STATE heard running:")
                 self._active = work
                 self._cmd_spoke = False
+                self._cmd_emitted_say = False
                 if self.voice is not None:
                     self.voice.play_earcon("ack")
             client = self._client
@@ -1197,6 +1799,10 @@ class VoiceToBrain:
                     for line in lines:
                         if (overlay_line := _translate_overlay_event(line)) is not None:
                             self._handle_overlay_event(overlay_line)
+                if not self._cmd_emitted_say:
+                    said = " ".join(line[5:].strip() for line in lines if line.startswith("say: ") and line[5:].strip())
+                    if said:
+                        self._handle_overlay_event(f"SAY {said}")
             detail = error or (lines[-1].strip() if lines else "")
             if work.workflow:
                 step = work.step + 1
@@ -1298,6 +1904,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Forward awake freefall-windows-voice commands to freefall-windows.exe.",
     )
+    parser.add_argument("--auto-app", action="store_true", help="Infer open apps locally in background mode")
+    parser.add_argument("--auto-window", action="store_true", help="Choose a named window within the selected app")
+    parser.add_argument(
+        "--visual-window-discovery",
+        action="store_true",
+        help="Opt in to bounded per-window visual previews as a fallback for ambiguous/descriptive window requests",
+    )
+    parser.add_argument(
+        "--vision-provider",
+        default=None,
+        help="Configured provider spec (e.g. openrouter:...) used for opt-in visual window discovery",
+    )
+    parser.add_argument(
+        "--visual-window-consent",
+        action="store_true",
+        help="Pre-consent to sending bounded per-window previews to the configured vision provider for this launch",
+    )
     parser.add_argument("--profile", type=Path, help="Local TOML preferences (defaults to PIP_PROFILE)")
     parser.add_argument(
         "--app",
@@ -1396,7 +2019,10 @@ def main(argv: list[str] | None = None) -> int:
         profile = load_profile(args.profile)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    args.app = args.app or profile.app
+    if args.mode == "drive" and _is_fullscreen_drive(args.app, args.mode):
+        args.app = "auto"
+    else:
+        args.app = args.app or profile.app
     voice = (
         None
         if (args.dry_run or args.no_voice)
@@ -1409,6 +2035,11 @@ def main(argv: list[str] | None = None) -> int:
     bridge = VoiceToBrain(
         client_exe=args.client_exe,
         app=args.app,
+        auto_app=args.auto_app,
+        auto_window=args.auto_window,
+        visual_windows=True if args.visual_window_discovery else None,
+        vision_provider_spec=args.vision_provider,
+        visual_consent=args.visual_window_consent,
         profile=profile,
         port=args.port,
         show_tokens=args.show_tokens,

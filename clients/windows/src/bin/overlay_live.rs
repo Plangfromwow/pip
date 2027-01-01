@@ -90,6 +90,24 @@ impl ConfirmState {
     }
 }
 
+const TRAVEL: Duration = Duration::from_millis(320);
+
+#[derive(Debug, Clone)]
+struct Motion {
+    from: (f32, f32),
+    to: (f32, f32),
+    start: Instant,
+}
+
+impl Motion {
+    fn point(&self, now: Instant) -> (f32, f32) {
+        let t = (now.saturating_duration_since(self.start).as_secs_f32() / TRAVEL.as_secs_f32()).min(1.0);
+        let ease = t * t * (3.0 - 2.0 * t);
+        let blend = |a: f32, b: f32| a + (b - a) * ease;
+        (blend(self.from.0, self.to.0), blend(self.from.1, self.to.1))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LiveState {
     voice: VoiceState,
@@ -99,6 +117,8 @@ struct LiveState {
     confirm: Option<ConfirmState>,
     usage_text: Option<String>,
     focus: Option<Focus>,
+    last_point: Option<(f32, f32)>,
+    motion: Option<Motion>,
     response: Option<(String, Instant)>,
     default_target: VirtualBounds,
     last_tick: Instant,
@@ -114,6 +134,8 @@ impl LiveState {
             confirm: None,
             usage_text: None,
             focus: None,
+            last_point: None,
+            motion: None,
             response: None,
             default_target: target,
             last_tick: now,
@@ -723,6 +745,9 @@ fn place_tag(
 
 impl LiveState {
     fn finish(&mut self, state: VoiceState) {
+        if state != VoiceState::Done {
+            self.motion = None;
+        }
         self.voice = state;
         self.running = false;
         self.focus = None;
@@ -766,6 +791,7 @@ impl LiveState {
                     VoiceState::Heard | VoiceState::Listening if self.confirm.is_some() => {}
                     VoiceState::Heard => {
                         // The remainder is a user transcript, never presentation text.
+                        self.motion = None;
                         self.running = text.starts_with("running:");
                         self.voice = VoiceState::Heard;
                         self.focus = None;
@@ -785,12 +811,15 @@ impl LiveState {
                     // Local guide coordinates belong to the old capture monitor.
                     self.draw_state.clear();
                     self.focus = None;
+                    self.last_point = None;
                     self.shape = ActiveShape::None;
+                    self.motion = None;
                     self.default_target = bounds;
                 }
             }
             LiveCmd::Level(_) => {} // Accepted for compatibility. No idle mic animation.
             LiveCmd::Show(shape) => {
+                self.motion = None;
                 self.shape = shape;
                 if shape == ActiveShape::None {
                     self.draw_state.clear();
@@ -805,6 +834,7 @@ impl LiveState {
                         ActiveShape::Highlight => (cx + 140.0, cy - 20.0),
                         ActiveShape::None => unreachable!(),
                     };
+                    self.last_point = Some(point);
                     self.focus = Some(Focus {
                         point,
                         action: "Look here".into(),
@@ -813,6 +843,12 @@ impl LiveState {
                 }
             }
             LiveCmd::Pointer { x, y, action } => {
+                let from = self.motion.as_ref().map(|m| m.point(now))
+                    .or_else(|| self.focus.as_ref().map(|f| f.point))
+                    .or(self.last_point)
+                    .unwrap_or((target.x as f32 + target.width as f32 - 24.0, target.y as f32 + 68.0));
+                self.motion = Some(Motion { from, to: (x, y), start: now });
+                self.last_point = Some((x, y));
                 self.focus = Some(Focus {
                     point: (x, y),
                     action,
@@ -824,6 +860,7 @@ impl LiveState {
                 self.response = Some((text, now + Duration::from_secs_f32(seconds)));
             }
             LiveCmd::Draw(cmd) => {
+                self.motion = None;
                 if let Err(e) = self.draw_state.apply_at(&default_draw_color(&cmd), now) {
                     eprintln!("freefall-overlay-live: DRAW failed: {e}");
                 } else if let Some((x, y)) = draw_focus_point(&cmd.shape) {
@@ -835,8 +872,10 @@ impl LiveState {
                         | DrawShape::Step { label, .. } => label.as_deref(),
                         _ => None,
                     };
+                    let point = (target.x as f32 + x, target.y as f32 + y);
+                    self.last_point = Some(point);
                     self.focus = Some(Focus {
-                        point: (target.x as f32 + x, target.y as f32 + y),
+                        point,
                         action: label.filter(|s| !s.is_empty()).unwrap_or("Look here").into(),
                         guide_seq: self.draw_state.entries().iter().map(|entry| entry.seq).max(),
                     });
@@ -848,6 +887,7 @@ impl LiveState {
                 self.clear_missing_guide();
             }
             LiveCmd::Confirm { id, duration, summary } => {
+                self.motion = None;
                 self.confirm = Some(ConfirmState {
                     id,
                     summary,
@@ -878,6 +918,11 @@ impl LiveState {
 
     fn next_timeout(&self, now: Instant) -> Duration {
         let mut timeout = Duration::from_millis(500);
+        if let Some(m) = &self.motion
+            && now < m.start + TRAVEL
+        {
+            timeout = Duration::from_millis(16);
+        }
         if let Some(c) = &self.confirm {
             let remaining = c.remaining(now);
             let nanos = remaining.subsec_nanos();
@@ -897,6 +942,13 @@ impl LiveState {
 
     fn tick(&mut self, now: Instant) -> bool {
         let mut dirty = self.draw_state.expire(now) > 0;
+        if let Some(m) = &self.motion {
+            dirty |= self.last_tick < m.start + TRAVEL;
+            if now >= m.start + TRAVEL {
+                self.motion = None;
+                dirty = true;
+            }
+        }
         self.clear_missing_guide();
         if self.response.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.response = None;
@@ -914,7 +966,9 @@ impl LiveState {
     }
 
     fn companion(&self, bounds: VirtualBounds, target: VirtualBounds, now: Instant) -> Option<[OverlayItem; 2]> {
-        let point = self.focus.as_ref().map(|f| f.point);
+        let point = self.motion.as_ref().map(|m| m.point(now))
+            .or_else(|| self.focus.as_ref().map(|f| f.point))
+            .or(self.last_point);
         let monitor = point.map_or(target, |p| monitor_for_point(p, target));
         if let Some(c) = self.confirm.as_ref().filter(|c| !c.is_expired(now)) {
             let prompt = format!("Say “allow” or “cancel”  ·  Cancels in {}s", c.remaining_secs_ceil(now));
@@ -955,7 +1009,17 @@ impl LiveState {
             }
             detail.push_str(usage);
         }
-        Some(place_tag(bounds, monitor, point, icon, label, &detail))
+        let mut items = place_tag(bounds, monitor, point, icon, label, &detail);
+        // A second press at the same coordinates should still be visible.
+        if let Some(m) = &self.motion
+            && let OverlayItem::DropPointer { scale, .. } = &mut items[0]
+        {
+            let t = now.saturating_duration_since(m.start).as_secs_f32() / TRAVEL.as_secs_f32();
+            if t < 1.0 {
+                *scale += 0.25 * (t * std::f32::consts::PI).sin();
+            }
+        }
+        Some(items)
     }
 
     fn build_snapshot_at(&self, bounds: VirtualBounds, now: Instant) -> OverlaySnapshot {
@@ -1472,6 +1536,7 @@ mod tests {
                     .is_empty()
             );
         }
+        let mut acted = false;
         for (cmd, icon, label) in [
             ("STATE awake", TagIcon::Ready, "Ready"),
             ("STATE listening secret", TagIcon::Mic, "Listening"),
@@ -1489,12 +1554,15 @@ mod tests {
             ("DONE", TagIcon::Done, "Done"),
         ] {
             send(&mut state, cmd, now);
-            let t = tag(&state, now);
+            let t = tag(&state, now + TRAVEL);
             assert_eq!(t.icon, icon, "{cmd}");
             assert_eq!(t.lines, [label]);
             assert!(t.detail.is_empty());
             assert_eq!(t.h, 34.0);
             if icon == TagIcon::Action {
+                acted = true;
+                assert_eq!(t.x, 539.0);
+            } else if acted {
                 assert_eq!(t.x, 539.0);
             } else {
                 assert!(t.x > 1500.0 && t.y >= 60.0 && t.y < 100.0);
@@ -1502,6 +1570,26 @@ mod tests {
         }
         assert!(parse_line("POINTER NaN 1").is_err());
         assert!(parse_line("CLICK 1 inf").is_err());
+    }
+
+    #[test]
+    fn click_travels_even_when_done_arrives_in_the_same_frame() {
+        let now = Instant::now();
+        let mut state = LiveState::new(test_bounds(), now);
+        send(&mut state, "STATE awake", now);
+        send(&mut state, "CLICK 566 219 Pressing", now);
+        send(&mut state, "STATE awake done", now);
+        assert_eq!(state.next_timeout(now), Duration::from_millis(16));
+        assert!(state.tick(now + TRAVEL / 2));
+        let mid = tag(&state, now + TRAVEL / 2);
+        assert!(mid.x > 605.0 && mid.x < 1500.0);
+        assert_eq!(tag(&state, now + TRAVEL).x, 605.0);
+        assert!(state.tick(now + TRAVEL));
+        assert_eq!(tag(&state, now + TRAVEL).x, 605.0);
+        // After the action settles, Pip stays at the last action point instead of returning home.
+        let later = now + Duration::from_secs(5);
+        state.tick(later);
+        assert_eq!(tag(&state, later).x, 605.0);
     }
 
     #[test]

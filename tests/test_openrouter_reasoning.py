@@ -18,6 +18,7 @@ import pytest
 
 from freefall.providers.base import Message, ProviderError
 from freefall.providers.openrouter import REASONING_HEADROOM, OpenRouterProvider
+from freefall.types import Frame
 
 MANDATORY = {"error": {"message": "Reasoning is mandatory for this endpoint and cannot be disabled.", "code": 400}}
 
@@ -59,6 +60,16 @@ def test_deepseek_flash_uses_norm1000_coordinates():
     assert provider("~deepseek/deepseek-flash-latest").coordinate_space == "norm1000"
     assert provider("deepseek/deepseek-v4-pro").coordinate_space == "pixels"
     assert provider("anthropic/claude-haiku-5.5").coordinate_space == "pixels"
+
+
+def test_lowest_cost_deepseek_route_keeps_images_and_normalized_coordinates():
+    model = "deepseek/deepseek-v4.1-flash-1214:floor"
+    planner = provider(model)
+    frame = Frame(b"synthetic", 1, 1, 0)
+    payload = planner.payload([Message("user", "read this")], [frame], 600)
+    assert planner.coordinate_space == "norm1000"
+    assert payload["model"] == model
+    assert payload["messages"][-1]["content"][0]["image_url"]["url"] == f"data:image/jpeg;base64,{frame.b64()}"
 
 
 def test_reasoning_off_by_default():

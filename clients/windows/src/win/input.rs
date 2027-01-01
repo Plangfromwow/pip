@@ -88,6 +88,7 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
         && probe::pid_of(h) == target.pid
         && probe::start_time(target.pid) == Some(target.start_time)
         && probe::matches_bound_window(h)
+        && probe::bench_window("Brave").is_ok_and(|b| b.is_none_or(|(hwnd, _)| probe::root_of(h) == hwnd))
 }
 
 /// The bound instance owns the foreground window.
@@ -1018,6 +1019,16 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        let target = if let Some((hwnd, binding)) = probe::bench_window("Brave")? {
+            // Switching trials allow only open_target, never typing or clicks.
+            // SAFETY: read-only foreground query.
+            if std::env::var_os("FREEFALL_BENCH_SWITCH").is_some() || unsafe { GetForegroundWindow() } != hwnd {
+                return Err("benchmark: input outside disposable browser".into());
+            }
+            Some(binding)
+        } else {
+            target
+        };
         // Only the batch right after a Start-key line (a `wait` between them
         // aside) may see Start come forward while it types (public #3045).
         let after_start = self.start_key_at.is_some_and(|t| t.elapsed() <= START_KEY_FRESH);
