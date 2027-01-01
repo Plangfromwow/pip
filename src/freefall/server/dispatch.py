@@ -498,6 +498,10 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=mode,
         )
+        if destination := cmd.args.get("destination"):
+            if mode != "drive" or "desktop.targets.v1" not in s.capabilities:
+                return ExecResult(cmd, error="destination unavailable")
+            item["destination"] = destination
         if self.drive_task is not None:
             item["task_id"] = self.drive_task[0]  # the app runs a Drive line only for the task it allowed
         if point := target(cmd, frame):
@@ -640,6 +644,10 @@ class WireSink(Executor):
             why = s.held_message()
             return [ExecResult(cmd, error=why) for cmd in cmds]
 
+        if any(cmd.args.get("destination") for cmd in cmds) and (
+            mode != "drive" or "desktop.targets.v1" not in s.capabilities or len(cmds) != 1
+        ):
+            return [ExecResult(cmd, error="destination unavailable") for cmd in cmds]
         batch_prefix = f"b{uuid.uuid4().hex[:10]}"
         items: list[dict] = []
         cmd_ids: list[str] = []
@@ -655,6 +663,8 @@ class WireSink(Executor):
                 frame_seq=frame.seq,
                 mode=mode,
             )
+            if destination := cmd.args.get("destination"):
+                item["destination"] = destination
             if mode == "drive" and os.environ.get("FREEFALL_UNBRIDLED") == "1":
                 item["confirmed"] = True
             if point := target(cmd, frame):

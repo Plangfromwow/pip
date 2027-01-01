@@ -501,6 +501,29 @@ class VoiceBridgeTests(unittest.TestCase):
         self.assertEqual(self.spawn.call_count, 1)
         self.assertIn("stale_target", self.err.getvalue())
 
+    def test_cancel_takes_priority_over_target_choice(self):
+        bridge, proc = self.running()
+        bridge._client._on_output("TARGET_CHOICE q1 Which board?")
+        bridge.handle_line("STATE heard cancel")
+        self.assertEqual(proc.sent(), "CANCEL_TASK")
+        self.assertIsNone(bridge._target_choice)
+        proc.emit("TASK_ERR task cancelled")
+        self.drain(bridge)
+
+    def test_target_reply_precedes_busy_queue(self):
+        bridge, proc = self.running()
+        prompt = threading.Event()
+        self.voice.speak.side_effect = lambda text, **kw: prompt.set() if text == "Which board?" else None
+        proc.emit("TARGET_CHOICE q1 Which board?")
+        self.assertTrue(prompt.wait(2))
+        bridge.handle_line("STATE heard the left one")
+        self.assertEqual(proc.sent(), "TARGET_REPLY q1 the left one")
+        proc.emit("TASK_OK")
+        self.assertEqual(proc.sent(), "second task")
+        proc.emit("TASK_OK")
+        self.drain(bridge)
+        self.assertIsNone(bridge._target_choice)
+
     def test_confirmation_reply_only_reaches_its_own_task(self):
         bridge, proc = self.running()
         pending = threading.Event()

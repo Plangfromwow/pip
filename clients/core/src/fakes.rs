@@ -20,6 +20,8 @@ pub type PostedLog = Rc<RefCell<Vec<(Mode, PlannedEvent)>>>;
 
 pub struct FakeCapture {
     pub display: DisplayInfo,
+    pub secondary: Option<DisplayInfo>,
+    pub revision: u64,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
@@ -45,6 +47,8 @@ pub struct FakeCapture {
 impl FakeCapture {
     pub fn new() -> Self {
         FakeCapture {
+            secondary: None,
+            revision: 0,
             display: DisplayInfo {
                 id: 1,
                 width_pt: 1280.0,
@@ -73,16 +77,74 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn layout_epoch(&self) -> u64 {
+        1
+    }
+
+    fn desktop_targets(&mut self, include_tabs: bool) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let tabs = if include_tabs {
+            json!([{"tab_id":"t1","index":0,"title":"Board","selected":true}])
+        } else {
+            json!([])
+        };
+        self.revision += 1;
+        let monitors: Vec<_> = self
+            .displays()
+            .iter()
+            .map(|d| {
+                let bounds = self.display_bounds(d.id).unwrap();
+                let spatial = if d.id == self.display.id { "primary" } else { "left" };
+                json!({"id":d.id,"gdi_index":d.id,"spatial":spatial,"aliases":[spatial],
+                "primary":d.id == self.display.id,"bounds_px":bounds,"work_area_px":bounds,"dpi_x":96,"dpi_y":96})
+            })
+            .collect();
+        let display = self.secondary.as_ref().unwrap_or(&self.display).id;
+        Ok(
+            json!({"layout_epoch":1,"revision":self.revision,"foreground_window_id":"w1",
+            "displays":monitors,
+            "windows":[{"window_id":"w1","app":"Fixture","title":"Board","display_id":display,
+            "bounds_px":self.display_bounds(display),"tabs":tabs,"tabs_complete":include_tabs,"foreground":true,"minimized":false}]}),
+        )
+    }
+
+    fn destination(&mut self, d: &crate::protocol::Destination) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        if d.revision.is_some_and(|r| r != self.revision) {
+            return Err("stale revision".into());
+        }
+        match d.op.as_str() {
+            "switch_display" => {
+                let display = self
+                    .displays()
+                    .into_iter()
+                    .find(|m| d.display == Some(json!(m.id)))
+                    .ok_or("unknown display")?;
+                Ok(json!({"display":display.id}))
+            }
+            "focus_window"
+                if self.revision > 0
+                    && d.window_id.as_deref() == Some("w1")
+                    && d.tab_id.as_deref().is_none_or(|t| t == "t1") =>
+            {
+                let display = self.secondary.as_ref().unwrap_or(&self.display).id;
+                Ok(json!({"display":display,"window_id":d.window_id,"tab_id":d.tab_id,"hwnd":42}))
+            }
+            _ => Err("stale destination".into()),
+        }
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
-        vec![self.display.clone()]
+        std::iter::once(&self.display)
+            .chain(self.secondary.iter())
+            .cloned()
+            .collect()
     }
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-        (display == self.display.id).then_some([
-            self.display.origin[0],
-            self.display.origin[1],
-            self.display.width_pt,
-            self.display.height_pt,
-        ])
+        let d = std::iter::once(&self.display)
+            .chain(self.secondary.iter())
+            .find(|d| d.id == display)?;
+        Some([d.origin[0], d.origin[1], d.width_pt, d.height_pt])
     }
     fn windows(&self) -> Vec<WindowInfo> {
         self.windows.borrow().clone()

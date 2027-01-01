@@ -1061,3 +1061,8 @@ def test_workflow_correlates_only_observed_scroll_to_its_input(monkeypatch):
                 await asyncio.wait_for(s.job, 2)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", ["switch to Brave on my left monitor", "look at my left monitor", "open Brave on screen 2"])
+def test_display_request_is_not_an_instant_open(text):
+    assert instant.match(text, platform="windows", mode="drive") is None

@@ -646,7 +646,12 @@ class LiveRunner:
                     self._end_live_session(wait=True)
                     return
                 query = extract_window_query(text)
-                if query:
+                # Full-screen Drive resolves the destination in the brain. FIND_WINDOW
+                # would race it and prefer a duplicate on the primary monitor.
+                full_drive = "--private" not in self._cmd and "--mode" in self._cmd and (
+                    self._cmd[self._cmd.index("--mode") + 1] == "drive"
+                )
+                if query and not full_drive:
                     self._write(f"FIND_WINDOW {query}")
             elif role == "agent" and kind == "final" and self.emit_overlay and text.strip():
                 self._emit_overlay(f"SAY {text.strip()}")

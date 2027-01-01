@@ -68,6 +68,66 @@ def _identity(hwnd):
         kernel.CloseHandle(handle)
 
 
+class UnsupportedTopologyError(RuntimeError):
+    """The current desktop cannot run a topology-specific benchmark."""
+
+
+def _monitor_work_area(monitor):
+    if not isinstance(monitor, dict):
+        return None
+    for field in ("work_area_px", "bounds_px"):
+        area = monitor.get(field)
+        if not isinstance(area, (list, tuple)) or len(area) != 4:
+            continue
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in area):
+            continue
+        left, top, width, height = area
+        if width > 0 and height > 0:
+            return (int(left), int(top), int(width), int(height))
+    return None
+
+
+def _monitor_label(monitor, index):
+    spatial = monitor.get("spatial")
+    if isinstance(spatial, str) and spatial.strip():
+        return spatial.strip()
+    return f"display-{monitor.get('id', index + 1)}"
+
+
+def select_dual_monitors(monitors):
+    """Return two distinct usable (label, monitor, work_area) entries.
+
+    Prefers the left and center monitor when both exist; otherwise the first
+    two usable monitors in topology order. Raises UnsupportedTopologyError
+    when fewer than two usable monitors are present.
+    """
+    usable = []
+    labels = set()
+    for index, monitor in enumerate(monitors or []):
+        area = _monitor_work_area(monitor)
+        if area is None:
+            continue
+        base = _monitor_label(monitor, index)
+        label, suffix = base, 1
+        while label in labels:
+            suffix += 1
+            label = f"{base}-{suffix}"
+        labels.add(label)
+        usable.append((label, monitor, area))
+    if len(usable) < 2:
+        raise UnsupportedTopologyError(
+            f"multi-monitor benchmark needs at least 2 usable monitors (found {len(usable)})"
+        )
+    by_label = {entry[0]: entry for entry in usable}
+    if "left" in by_label and "center" in by_label:
+        chosen = [by_label["left"], by_label["center"]]
+    else:
+        chosen = usable[:2]
+    if chosen[0][1] is chosen[1][1]:
+        chosen = usable[:2]
+    return chosen
+
+
 @dataclass(frozen=True)
 class Window:
     app: str
@@ -114,6 +174,22 @@ class Window:
         # Since `self.check()` verified this HWND is foreground, grab its exact screen rect.
         image = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
         self.check()
+        if image.convert("L").getextrema()[1] < 10:
+            raise RuntimeError("empty window capture")
+        image.save(path)
+
+    def screenshot_no_focus(self, path):
+        from PIL import ImageGrab
+
+        self.check(front=False)
+        _, user = _api()
+        rect = wt.RECT()
+        if not user.GetWindowRect(wt.HWND(self.hwnd), ct.byref(rect)):
+            raise ct.WinError()
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            raise RuntimeError("invalid window rect")
+        image = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
+        self.check(front=False)
         if image.convert("L").getextrema()[1] < 10:
             raise RuntimeError("empty window capture")
         image.save(path)
@@ -189,7 +265,7 @@ class Desktop(ExitStack):
             proc.wait()
             raise
 
-    def launch(self, app, args, enumerate_windows, *, state_file: Path | None = None):
+    def _open_window(self, key, app, args, enumerate_windows, *, state_file: Path | None = None):
         before = set(enumerate_windows())
         proc = self.spawn(args, exact_image=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 12
@@ -205,23 +281,77 @@ class Desktop(ExitStack):
                 window = Window(app, hwnd, *_identity(hwnd), state_file=str(state_file) if state_file else None)
                 if window.pid != proc.pid:
                     raise RuntimeError("window changed during startup")
-                self.windows[app] = window
+                self.windows[key] = window
                 window.check(front=False)
-                # Full-screen Drive starts on display 1. Both disposable
-                # windows must cover the primary monitor before it captures.
-                user.ShowWindow(wt.HWND(hwnd), 9)
-                if not user.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0, 0x15):
-                    raise ct.WinError()
-                user.ShowWindow(wt.HWND(hwnd), 3)
-                _focus_hwnd(hwnd)
-                time.sleep(0.35)
-                window.check()
-                bounds = wt.RECT()
-                if not user.GetWindowRect(wt.HWND(hwnd), ct.byref(bounds)) or bounds.left > 0 or bounds.top > 0:
-                    raise RuntimeError(f"{app} did not maximize on the primary monitor")
                 return window
             time.sleep(0.05)
         raise RuntimeError(f"no new {app} HWND owned by launch PID {proc.pid}")
+
+    def launch(self, app, args, enumerate_windows, *, state_file: Path | None = None):
+        window = self._open_window(app, app, args, enumerate_windows, state_file=state_file)
+        hwnd = window.hwnd
+        _, user = _api()
+        # Full-screen Drive starts on display 1. Both disposable
+        # windows must cover the primary monitor before it captures.
+        user.ShowWindow(wt.HWND(hwnd), 9)
+        if not user.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0, 0x15):
+            raise ct.WinError()
+        user.ShowWindow(wt.HWND(hwnd), 3)
+        _focus_hwnd(hwnd)
+        time.sleep(0.35)
+        window.check()
+        bounds = wt.RECT()
+        if not user.GetWindowRect(wt.HWND(hwnd), ct.byref(bounds)) or bounds.left > 0 or bounds.top > 0:
+            raise RuntimeError(f"{app} did not maximize on the primary monitor")
+        return window
+
+    def launch_on_monitor(self, key, app, args, enumerate_windows, monitor_work_area,
+                          *, focus=True, state_file: Path | None = None):
+        if not isinstance(monitor_work_area, (list, tuple)) or len(monitor_work_area) != 4:
+            raise ValueError("monitor_work_area must be (left, top, width, height)")
+        left, top, width, height = (int(value) for value in monitor_work_area)
+        if width <= 0 or height <= 0:
+            raise ValueError("monitor work area must be positive")
+        profile = self.enter_context(
+            tempfile.TemporaryDirectory(dir=getattr(self, "profile", self.directory),
+                                         ignore_cleanup_errors=True)
+        )
+        if not args:
+            raise RuntimeError("launch args are empty")
+        launch_args = [arg for arg in args if not str(arg).startswith("--user-data-dir=")]
+        launch_args = [launch_args[0], f"--user-data-dir={profile}", *launch_args[1:]]
+        window = self._open_window(key, app, launch_args, enumerate_windows, state_file=state_file)
+        _, user = _api()
+        hwnd = wt.HWND(window.hwnd)
+        # Restore first: a maximized window ignores SetWindowPos coordinates
+        # and would otherwise maximize on its previous monitor.
+        user.ShowWindow(hwnd, 9)
+        if not user.SetWindowPos(hwnd, None, left, top, width, height, 0x14):
+            raise ct.WinError()
+        user.ShowWindow(hwnd, 3)
+        if focus:
+            _focus_hwnd(window.hwnd)
+        time.sleep(0.35)
+        window.check(front=focus)
+        bounds = wt.RECT()
+        if not user.GetWindowRect(hwnd, ct.byref(bounds)):
+            raise ct.WinError()
+        window_width = max(0, bounds.right - bounds.left)
+        window_height = max(0, bounds.bottom - bounds.top)
+        overlap_width = max(0, min(bounds.right, left + width) - max(bounds.left, left))
+        overlap_height = max(0, min(bounds.bottom, top + height) - max(bounds.top, top))
+        if (window_width <= 0 or window_height <= 0
+                or overlap_width * overlap_height * 2 <= window_width * window_height):
+            raise RuntimeError(
+                f"{app} did not maximize on the requested monitor ({left}, {top}, {width}, {height})"
+            )
+        window.check(front=focus)
+        return window
+
+    def focus_window(self, window):
+        _focus_hwnd(window.hwnd)
+        time.sleep(0.2)
+        window.check()
 
     def start(self, brave, enumerate_windows, switch=False, *, incognito=True, accessibility=False):
         if not brave:
@@ -258,18 +388,45 @@ class Desktop(ExitStack):
             *(["--force-renderer-accessibility"] if accessibility else []), "--start-maximized", "about:blank",
         ], enumerate_windows)
 
+    def start_dual_excalidraw(self, brave, enumerate_windows, monitors):
+        chosen = select_dual_monitors(monitors)
+        if not brave:
+            raise RuntimeError("Brave executable not found")
+        windows = {}
+        for label, _monitor, area in chosen:
+            args = [
+                str(brave), "--incognito", "--new-window", "--no-first-run",
+                "--no-default-browser-check", "--disable-sync", "--disable-features=Translate",
+                "--force-renderer-accessibility", "https://excalidraw.com",
+            ]
+            windows[label] = self.launch_on_monitor(
+                f"Brave:{label}", "Brave", args, enumerate_windows, area, focus=True
+            )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if all("excalidraw" in window.title().lower() for window in windows.values()):
+                break
+            time.sleep(0.15)
+        else:
+            raise RuntimeError("Excalidraw boards did not load in both disposable windows")
+        decoy = list(windows.values())[-1]
+        _focus_hwnd(decoy.hwnd)
+        time.sleep(0.2)
+        decoy.check()
+        return windows
+
     def configure(self, env):
         env["FREEFALL_BENCH_WINDOWS"] = ",".join(
             f"{w.app}:{w.hwnd}:{w.pid}:{w.birth}" for w in self.windows.values()
         )
         env.pop("FREEFALL_BENCH_SWITCH", None)
-        if "Notepad" in self.windows:
+        if any(w.app == "Notepad" for w in self.windows.values()):
             env["FREEFALL_BENCH_SWITCH"] = "1"
 
 
-def browser_state(browser):
+def browser_state(browser, *, front=True):
     """Read tab names and the omnibox through UI Automation, without keystrokes."""
-    browser.check()
+    browser.check(front=front)
     script = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -300,7 +457,7 @@ $urls = @(Get-BenchElements ([System.Windows.Automation.ControlType]::Edit) |
         creationflags=0x08000000, env={**os.environ, "PIP_BENCH_HWND": str(browser.hwnd)},
         timeout=8, capture_output=True, check=True, text=True,
     )
-    browser.check()
+    browser.check(front=front)
     raw = json.loads(result.stdout)
     tabs_raw = raw.get("tabs") or []
     urls_raw = raw.get("urls") or []

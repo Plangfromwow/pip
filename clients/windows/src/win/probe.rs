@@ -279,8 +279,12 @@ pub(super) fn bench_window(app: &str) -> Result<Option<(HWND, TargetBinding)>, S
     let Some(spec) = std::env::var_os("FREEFALL_BENCH_WINDOWS") else {
         return Ok(None);
     };
-    let (hwnd, target) = bench_identity(&spec.to_string_lossy(), app)
-        .ok_or("benchmark: target outside disposable windows")?;
+    let spec = spec.to_string_lossy();
+    let exact = std::env::var("PIP_WINDOW_HINT").ok();
+    // SAFETY: read-only foreground query.
+    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    let (hwnd, target) = bench_choice(&spec, app, exact.as_deref(), front)
+        .ok_or("benchmark: ambiguous or outside disposable windows")?;
     let h = HWND(hwnd as *mut _);
     if pid_of(h) != target.pid || start_time(target.pid) != Some(target.start_time) {
         return Err("benchmark: window identity changed".into());
@@ -288,17 +292,49 @@ pub(super) fn bench_window(app: &str) -> Result<Option<(HWND, TargetBinding)>, S
     Ok(Some((h, target)))
 }
 
-fn bench_identity(spec: &str, app: &str) -> Option<(isize, TargetBinding)> {
+fn bench_choice(spec: &str, app: &str, hint: Option<&str>, front: isize) -> Option<(isize, TargetBinding)> {
+    let mut entries = Vec::new();
     for entry in spec.split(',') {
-        let mut fields = entry.split(':');
-        if fields.next()?.eq_ignore_ascii_case(app) {
-            let hwnd = fields.next()?.parse().ok()?;
-            let pid = fields.next()?.parse().ok()?;
-            let start_time = fields.next()?.parse().ok()?;
-            return Some((hwnd, TargetBinding { pid, start_time }));
+        let (name, identity) = entry.split_once(':')?;
+        if name.eq_ignore_ascii_case(app) {
+            entries.push(crate::preview::parse_hwnd_hint(&format!("hwnd:{identity}"))?);
         }
     }
-    None
+    let (raw, pid, start_time) = if let Some(hint) = hint.filter(|s| s.starts_with("hwnd:")) {
+        let wanted = crate::preview::parse_hwnd_hint(hint)?;
+        entries.into_iter().find(|e| *e == wanted)?
+    } else if entries.len() == 1 {
+        entries[0]
+    } else {
+        entries.into_iter().find(|e| e.0 == front)?
+    };
+    Some((raw, TargetBinding { pid, start_time }))
+}
+
+#[test]
+fn multi_brave_bench_allowlist_entries() {
+    let spec = "Brave:11:2:3,Brave:22:2:3";
+    assert_eq!(bench_choice(spec, "Brave", None, 22).unwrap().0, 22);
+    assert_eq!(bench_choice(spec, "Brave", Some("hwnd:11:2:3"), 22).unwrap().0, 11);
+    assert!(bench_choice(spec, "Brave", Some("hwnd:22:2:4"), 22).is_none());
+    assert!(bench_choice(spec, "Brave", None, 0).is_none());
+}
+
+#[cfg(test)]
+fn bench_identity(spec: &str, app: &str) -> Option<(isize, TargetBinding)> {
+    bench_choice(spec, app, None, 0)
+}
+
+pub(super) fn inventory_identity(w: &RawWindow) -> Option<(String, String)> {
+    let (pid, _) = winlist::owner(w);
+    let birth = start_time(pid)?;
+    let path = image_path(pid)?;
+    let app = std::path::Path::new(&path).file_stem()?.to_string_lossy().into_owned();
+    let mut current = 0;
+    // SAFETY: read-only query, recheck the enumerated root before publishing its identity.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd(w.hwnd), Some(&mut current)) };
+    if thread == 0 || current != w.pid { return None; }
+    Some((format!("hwnd:{}:{pid}:{birth}", w.hwnd), app))
 }
 
 #[test]

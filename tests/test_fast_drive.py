@@ -944,5 +944,176 @@ class FastDriveLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("press 5", house_lines)
 
 
+class DesktopTargetTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from freefall.config import Config
+        from freefall.server.session import Session
+
+        self.events = []
+        self.displays = [dict(id=1, spatial="left"), dict(id=2, spatial="right")]
+        self.windows = [dict(window_id=f"w{i}", display_id=i, app="Brave", title="Excalidraw") for i in (1, 2)]
+        s = self.session = Session(Config(decider="local", grounder=""), ws=self)
+        s.local = False
+        s.owner = s.consent = True
+        s.mode, s.modes, s.platform = "drive", {"drive"}, "windows"
+        s.capabilities = {"desktop.targets.v1"}
+        s.displays = {d["id"]: d for d in self.displays}
+        s.ring.push(_frame(b"decoy"), seq=1)
+
+    async def send(self, payload):
+        event = json.loads(payload)
+        kind, data = event["type"], event["data"]
+        self.events.append((kind, data))
+        if kind == "desktop.query":
+            windows = self.windows
+            if data["include_tabs"]:
+                windows = [dict(w, tabs=[dict(title="Excalidraw", tab_id="tab")]) for w in windows]
+            await self.reply("client.targets", query_id=data["query_id"], layout_epoch=4, revision=7,
+                             capture_display=2, foreground_window_id=None, displays=self.displays, windows=windows)
+        elif kind == "target.choice":
+            await self.reply("target.reply", request_id="stale", text="right")
+            await self.reply("target.reply", request_id=data["request_id"], text="the left one")
+        elif kind == "computer.commands":
+            cmd, = data["cmds"]
+            obs = dict(cmd["destination"], target_epoch=9)
+            await self.reply("computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], ok=True, observed=obs)])
+
+    async def reply(self, kind, **data):
+        await self.session.receive(json.dumps(dict(type=kind, data=data)))
+
+    async def test_pure_switch_and_ambiguous_choice_without_planner(self):
+        from unittest.mock import patch
+
+        s = self.session
+        with patch.object(s, "planning_brain", side_effect=AssertionError):
+            for task in ("look at my left monitor", "switch to Excalidraw"):
+                info = await s.start(task, user=True)
+                await asyncio.wait_for(s.job, 1)
+                self.assertEqual(s.describe(s.tasks.get(info["task_id"]))["state"], "done")
+        dests = [d["cmds"][0]["destination"] for k, d in self.events if k == "computer.commands"]
+        self.assertEqual([d["op"] for d in dests], ["switch_display", "focus_window"])
+        self.assertEqual(dests[-1]["window_id"], "w1")
+        self.assertEqual([d["choices"] for k, d in self.events if k == "target.choice"], [["left", "right"]])
+        self.assertIsNone(s.pending_target)
+
+    async def test_single_monitor_and_legacy_client_skip_queries(self):
+        import os
+        from unittest.mock import patch
+
+        from freefall.server import session as session_mod
+
+        s = self.session
+        s.cfg.provider = "openrouter:test"
+        with (patch.dict(os.environ, FREEFALL_FAST_DRIVE="1"),
+              patch.object(session_mod, "get_provider", return_value=ScriptedProvider("offline")),
+              patch.object(s, "require_key")):
+            s.displays.pop(2)
+            await s.start("Draw a house in Excalidraw", user=True)
+            await asyncio.wait_for(s.job, 1)
+            s.capabilities.clear()
+            await s.start("Draw a house on my left monitor", user=True)
+            await asyncio.wait_for(s.job, 1)
+        self.assertFalse(any(k == "desktop.query" for k, _ in self.events))
+
+    async def test_targeted_planner_sees_only_the_focused_screen(self):
+        import os
+        from unittest.mock import patch
+
+        from freefall.server import session as session_mod
+
+        s = self.session
+        s.cfg.provider = "openrouter:test"
+        provider = ScriptedProvider("offline")
+        with (patch.dict(os.environ, FREEFALL_FAST_DRIVE="1"),
+              patch.object(session_mod, "get_provider", return_value=provider),
+              patch.object(s, "require_key")):
+            await s.start("Draw a house on the Excalidraw on my left monitor", user=True)
+            for _ in range(20):
+                await asyncio.sleep(0)
+                if s.active_destination or s.job.done():
+                    break
+            self.assertEqual(s.active_destination["window_id"], "w1")
+            self.assertFalse(provider.calls)
+            s.ring.push(_frame(b"left"), seq=2)
+            await self.reply("media.frame.meta", seq=2, **s.active_destination)
+            await asyncio.wait_for(s.job, 1)
+        first = provider.plan_calls[0]
+        self.assertEqual(first["images"][0].jpeg, b"left")
+        self.assertIn("already focused", first["messages"][-1].content)
+
+    async def test_open_missing_app_on_numbered_screen(self):
+        self.windows.clear()
+        await self.session.start("open Brave on screen 2", user=True)
+        await asyncio.wait_for(self.session.job, 1)
+        dest, = [d["cmds"][0]["destination"] for k, d in self.events if k == "computer.commands"]
+        self.assertEqual(dest, dict(op="open", target="Brave", display=2, layout_epoch=4, revision=7))
+
+    async def test_benchmark_keeps_both_native_receipts(self):
+        import os
+        from unittest.mock import Mock, patch
+
+        self.session.telemetry = Mock()
+        with patch.dict(os.environ, FREEFALL_BENCH_WINDOWS="1"):
+            await self.reply("computer.command.results", results=[
+                dict(cmd_id=str(i), ok=True, observed=dict(target_hwnd=i, target_display=i)) for i in (1, 2)
+            ])
+        calls = self.session.telemetry.event.call_args_list
+        self.assertEqual([c.kwargs["target_hwnd"] for c in calls], [1, 2])
+        self.assertEqual([c.kwargs["target_display"] for c in calls], [1, 2])
+
+    async def test_missing_display_never_posts(self):
+        self.displays.pop()
+        await self.session.start("look at my right monitor", user=True)
+        await asyncio.wait_for(self.session.job, 1)
+        self.assertTrue(any(k == "say" and "right" in d["text"] for k, d in self.events))
+        self.assertFalse(any(k == "computer.commands" for k, _ in self.events))
+
+    async def test_lazy_tabs_and_delayed_frame_metadata(self):
+        from unittest.mock import AsyncMock
+        from freefall.targeting import parse_target_request
+        from freefall.server.dispatch import WireSink
+
+        s = self.session
+        self.windows[0]["title"] = "Other"
+        brain = FastDriveBrain(None, WireSink(s), s.ring, s.clock)
+        brain.run = AsyncMock()
+        task = "Draw a house on the Excalidraw on my left monitor"
+        job = asyncio.create_task(s._run_targeted(brain, task, parse_target_request(task)))
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if job.done() or s.active_destination:
+                break
+        self.assertEqual([d["include_tabs"] for k, d in self.events if k == "desktop.query"], [False, True])
+        self.assertEqual(s.active_destination["tab_id"], "tab")
+        s.ring.push(_frame(b"old"), seq=2)
+        await self.reply("media.frame.meta", seq=2, layout_epoch=4, target_epoch=8, display=2)
+        await asyncio.sleep(0)
+        brain.run.assert_not_called()
+        self.assertFalse(brain._frame_ready(s.ring.newest()))
+        s.ring.push(_frame(b"left"), seq=3)
+        await self.reply("media.frame.meta", seq=3, **s.active_destination)
+        await asyncio.wait_for(job, 1)
+        brain.run.assert_awaited_once_with(task)
+        self.assertTrue(brain._frame_ready(s.ring.newest()))
+        self.assertEqual(s.ring.newest().meta["window_id"], "w1")
+        s.ring.push(_frame(b"wrong layout"), seq=4)
+        await self.reply("media.frame.meta", seq=4, layout_epoch=5, target_epoch=9)
+        self.assertIsNone(await brain._wait_fresh(3, 0.001))
+        waiting = asyncio.create_task(brain._fresh_ready_frame())
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        s.ring.push(_frame(b"left again"), seq=5)
+        await self.reply("media.frame.meta", seq=5, **s.active_destination)
+        self.assertEqual((await asyncio.wait_for(waiting, 1)).seq, 5)
+
+    def test_display_actions_end_the_batch(self):
+        from freefall.brain.drive_plan import compile_turn
+
+        for action in [dict(op="open", target="Brave", display="left"), dict(op="switch_display", display="left")]:
+            lines, dest = compile_turn([action, dict(op="click", x=1, y=2)], 800, 600)
+            self.assertEqual(dest, action)
+            self.assertEqual(lines, ["wait 0"])
+
+
 if __name__ == "__main__":
     unittest.main()

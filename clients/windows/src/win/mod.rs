@@ -10,6 +10,7 @@ pub mod jpeg;
 pub mod monitor;
 pub mod overlay;
 pub mod probe;
+pub mod topology;
 
 use freefall_client_core::backend::{Backends, Capture};
 use freefall_client_core::privacy::TargetBinding;

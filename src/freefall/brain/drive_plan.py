@@ -38,6 +38,8 @@ Use a 0-1000 screenshot grid. Batch actions until a new view is needed.
   open an external browser or add waits. This action handles focus, replacement and loading.
   Never repeat navigate_url with new_tab true if the requested site is already open in a new tab.
 - Switch apps with {"op":"open","target":"Notepad"}. Use open for URLs only outside a browser.
+  If explicitly requested, use {"op":"switch_display","display":"left"} or add display to open.
+  Send a display change alone, then inspect the new frame.
 - Other ops: click/double/move(x,y), drag(x1,y1,x2,y2), scroll(x,y,dx,dy), type(text), press(key), wait(ms).
 - On a visible drawing canvas use ONE {"op":"draw_scene","app":"excalidraw","canvas":[180,240,850,880],
   "shapes":[["rect",0.2,0.4,0.8,0.9],["line",0.2,0.4,0.5,0.1]]}.
@@ -244,6 +246,7 @@ class _Compiler:
         self.width = width
         self.height = height
         self.commands: list[str] = []
+        self.destination = None
         self.full = False
         self.reserved = 0
 
@@ -274,6 +277,21 @@ class _Compiler:
 
     def _action(self, action: dict[str, Any]) -> None:
         op = str(action.get("op") or action.get("action") or "").strip().lower()
+        if op in ("switch_display", "open") and "display" in action:
+            # End this turn at the display boundary. Later coordinates need new pixels.
+            self.full = True
+            display = action["display"]
+            if self.commands or type(display) not in (str, int) or not str(display).strip():
+                return
+            dest = {"op": op, "display": display}
+            if op == "open":
+                target = _as_str(action.get("target"))
+                if not target:
+                    return
+                dest["target"] = target[:200]
+            self.destination = dest
+            self.add_lines(["wait 0"])
+            return
         if op == "navigate_url":
             url = _as_str(action.get("url"))
             if not _WEB_URL.fullmatch(url):
@@ -498,6 +516,8 @@ def browser_navigation(actions: list[dict[str, Any]], task: str) -> list[dict[st
     if not core:
         return actions
     new_tab = bool(re.search(r"\bnew tab\b", task, re.I))
+    if any("display" in a for a in core):
+        return actions
     if len(core) == 1 and core[0].get("op") == "open":
         url = _as_str(core[0].get("target"))
     elif (len(core) >= 2 and core[-2].get("op") == "type" and core[-1].get("op") == "press"
@@ -515,6 +535,11 @@ def browser_navigation(actions: list[dict[str, Any]], task: str) -> list[dict[st
     if not _WEB_URL.fullmatch(url):
         return actions
     return [{"op": "navigate_url", "url": url, "new_tab": new_tab}]
+
+
+def compile_turn(actions: list[dict[str, Any]], width: int, height: int) -> tuple[list[str], dict | None]:
+    compiler = _Compiler(width, height)
+    return compiler.compile(actions), compiler.destination
 
 
 def compile_actions(actions: list[dict[str, Any]], width: int, height: int) -> list[str]:

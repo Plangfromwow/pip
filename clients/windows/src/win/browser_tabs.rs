@@ -102,10 +102,10 @@ fn child_or_sibling(
 
 struct Discovery<'a> {
     walker: &'a IUIAutomationTreeWalker,
-    hint: &'a str,
+    hint: Option<&'a str>,
     deadline: Instant,
     remaining: usize,
-    found: Option<Tab>,
+    found: Vec<Tab>,
 }
 
 impl Discovery<'_> {
@@ -138,16 +138,18 @@ impl Discovery<'_> {
                         self.scan_children(root, &element, strip, depth + 1)?;
                     } else if role == UIA_TabItemControlTypeId
                         && let Some(strip) = strip
-                        && matches_spoken_hint(&element.CurrentName()?.to_string(), self.hint)
+                        && match self.hint {
+                            Some(hint) => matches_spoken_hint(&element.CurrentName()?.to_string(), hint),
+                            None => true,
+                        }
                     {
-                        record_match(
-                            &mut self.found,
+                        self.found.push(
                             Tab {
                                 root: root.clone(),
                                 strip: strip.clone(),
                                 item: element.clone(),
                             },
-                        )?;
+                        );
                     }
                 }
             }
@@ -161,16 +163,16 @@ fn discover(
     uia: &IUIAutomation,
     walker: &IUIAutomationTreeWalker,
     windows: &[isize],
-    hint: &str,
+    hint: Option<&str>,
     is_live: &impl Fn(isize) -> bool,
     deadline: Instant,
-) -> Result<Tab> {
+) -> Result<Vec<Tab>> {
     let mut scan = Discovery {
         walker,
         hint,
         deadline,
         remaining: MAX_NODES,
-        found: None,
+        found: Vec::new(),
     };
     let mut visited = HashSet::new();
     for &hwnd in windows {
@@ -204,14 +206,14 @@ fn discover(
         };
         scan.scan_children(&root, &root.element, None, 1)?;
     }
-    scan.found.ok_or(Failure::Unverified)
+    Ok(scan.found)
 }
 
 fn verified_pattern(
     uia: &IUIAutomation,
     expected: &Tab,
     current: &Tab,
-    hint: &str,
+    hint: Option<&str>,
 ) -> Result<IUIAutomationSelectionItemPattern> {
     // SAFETY: read-only UIA queries on the freshly discovered chrome tab.
     unsafe {
@@ -227,7 +229,7 @@ fn verified_pattern(
             || current.item.CurrentControlType()? != UIA_TabItemControlTypeId
             || current.item.CurrentProcessId()? as u32 != current.root.pid
             || !current.item.CurrentIsEnabled()?.as_bool()
-            || !matches_spoken_hint(&current.item.CurrentName()?.to_string(), hint)
+            || (hint.is_some() && !matches_spoken_hint(&current.item.CurrentName()?.to_string(), hint.unwrap_or_default()))
         {
             return Err(Failure::Unverified);
         }
@@ -241,6 +243,50 @@ fn verified_pattern(
         }
         Ok(pattern)
     }
+}
+
+fn automation() -> Result<(IUIAutomation, IUIAutomationTreeWalker)> {
+    // SAFETY: the caller initialized COM, timeouts are local to this client.
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        let settings = uia.cast::<IUIAutomation2>()?;
+        settings.SetConnectionTimeout(CALL_TIMEOUT_MS)?;
+        settings.SetTransactionTimeout(CALL_TIMEOUT_MS)?;
+        let walker = uia.RawViewWalker()?;
+        Ok((uia, walker))
+    }
+}
+
+/// Read only browser chrome. Verify the same ordered elements on a second walk.
+pub(crate) fn list_tabs(window_id: &str) -> std::result::Result<Vec<crate::topology::TabInfo>, String> {
+    list(window_id).map_err(|_| "browser tab inventory incomplete".into())
+}
+
+fn list(window_id: &str) -> Result<Vec<crate::topology::TabInfo>> {
+    let (raw, pid, birth) = crate::preview::parse_hwnd_hint(window_id).ok_or(Failure::Unverified)?;
+    let live = |h| super::probe::pid_of(super::probe::hwnd(h)) == pid && super::probe::start_time(pid) == Some(birth);
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    let (uia, walker) = automation()?;
+    let scan = || discover(&uia, &walker, &[raw], None, &live, deadline);
+    let expected = scan()?;
+    let current = scan()?;
+    if expected.is_empty() || expected.len() != current.len() { return Err(Failure::Unverified); }
+    let mut tabs = Vec::new();
+    for (index, (a, b)) in expected.iter().zip(&current).enumerate() {
+        if Instant::now() >= deadline { return Err(Failure::Unverified); }
+        let pattern = verified_pattern(&uia, a, b, None)?;
+        // SAFETY: only property getters on verified chrome elements.
+        unsafe {
+            tabs.push(crate::topology::TabInfo {
+                tab_id: format!("{window_id}:tab:{index}"),
+                index,
+                title: b.item.CurrentName()?.to_string(),
+                selected: pattern.CurrentIsSelected()?.as_bool(),
+            });
+        }
+    }
+    if !live(raw) || Instant::now() >= deadline { return Err(Failure::Unverified); }
+    Ok(tabs)
 }
 
 pub(crate) fn select_unique(
@@ -259,17 +305,19 @@ fn select(windows: &[isize], hint: &str, is_live: &impl Fn(isize) -> bool) -> Re
     // SAFETY: the caller initialized COM on this thread. Timeouts apply only
     // to this UIA client. Select is the only mutating operation on the browser.
     unsafe {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        let settings = uia.cast::<IUIAutomation2>()?;
-        settings.SetConnectionTimeout(CALL_TIMEOUT_MS)?;
-        settings.SetTransactionTimeout(CALL_TIMEOUT_MS)?;
-        let walker = uia.RawViewWalker()?;
-        let scan = || discover(&uia, &walker, windows, hint, is_live, deadline);
+        let (uia, walker) = automation()?;
+        let scan = || {
+            let mut found = None;
+            for tab in discover(&uia, &walker, windows, Some(hint), is_live, deadline)? {
+                record_match(&mut found, tab)?;
+            }
+            found.ok_or(Failure::Unverified)
+        };
         let expected = scan()?;
         let hwnd = expected.root.hwnd;
 
         let current = scan()?;
-        let pattern = verified_pattern(&uia, &expected, &current, hint)?;
+        let pattern = verified_pattern(&uia, &expected, &current, Some(hint))?;
         let selected = pattern.CurrentIsSelected()?.as_bool();
         if !is_live(hwnd) || Instant::now() >= deadline {
             return Err(Failure::Unverified);
@@ -279,7 +327,7 @@ fn select(windows: &[isize], hint: &str, is_live: &impl Fn(isize) -> bool) -> Re
         }
 
         let current = scan()?;
-        let pattern = verified_pattern(&uia, &expected, &current, hint)?;
+        let pattern = verified_pattern(&uia, &expected, &current, Some(hint))?;
         if !pattern.CurrentIsSelected()?.as_bool() || !is_live(hwnd) || Instant::now() >= deadline {
             return Err(Failure::Unverified);
         }

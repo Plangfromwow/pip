@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus", "ax.ocr", "pip.workflow"],
+  "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus", "ax.ocr", "pip.workflow", "desktop.targets.v1"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "system_prompt_in_front", "read_only_field", "not_selected", "file_window_unreachable", "covered_by_window", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "ax-select", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -74,9 +74,10 @@
           "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "drive.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
+          "client.targets", "target.reply",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "drive.request", "drive.answered", "drive.task", "ink.draw", "say", "say.partial", "task.updated", "clock.report", "model.call", "error",
-          "live.state", "live.transcript", "live.activity", "ax.query"
+          "live.state", "live.transcript", "live.activity", "ax.query", "desktop.query", "target.choice"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
         "session": {"type": ["string", "null"], "maxLength": 128},
@@ -102,6 +103,7 @@
         {"if": {"properties": {"type": {"const": "routines.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/RoutinesSet"}}}},
         {"if": {"properties": {"type": {"const": "answer.insert"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AnswerInsert"}}}},
         {"if": {"properties": {"type": {"const": "draw.event"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/DrawEvent"}}}},
+        {"if": {"properties": {"type": {"const": "client.targets"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ClientTargets"}}}},
         {"if": {"properties": {"type": {"const": "session.created"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SessionCreated"}}}},
         {"if": {"properties": {"type": {"const": "computer.label.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LabelUpdated"}}}},
         {"if": {"properties": {"type": {"const": "computer.commands"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Commands"}}}},
@@ -120,7 +122,10 @@
         {"if": {"properties": {"type": {"const": "live.state"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveState"}}}},
         {"if": {"properties": {"type": {"const": "live.transcript"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveTranscript"}}}},
         {"if": {"properties": {"type": {"const": "live.activity"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveActivity"}}}},
-        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}}
+        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}},
+        {"if": {"properties": {"type": {"const": "target.reply"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TargetReply"}}}},
+        {"if": {"properties": {"type": {"const": "target.choice"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/TargetChoice"}}}},
+        {"if": {"properties": {"type": {"const": "desktop.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/DesktopQuery"}}}}
       ]
     },
     "BrainEnvelope": {
@@ -259,7 +264,9 @@
         "ok": {"type": "boolean"},
         "at": {"type": "number", "description": "Client clock (the session ts clock) when the OS event was posted."},
         "error": {"type": "string"},
-        "observed": {"type": "object", "description": "Client read-back: via (x-observed-via) and other facts. confirm \"unconfirmed\" with ok true: the input was posted but its effect could be neither confirmed nor ruled out (a chat box empty before and after a type ending in a line break); the brain reports the line as unconfirmed and does not repeat it blindly."}
+        "observed": {"type": "object", "description": "Client read-back: via (x-observed-via) and other facts. confirm \"unconfirmed\" with ok true: the input was posted but its effect could be neither confirmed nor ruled out (a chat box empty before and after a type ending in a line break); the brain reports the line as unconfirmed and does not repeat it blindly. With desktop.targets.v1, optional layout_epoch, target_epoch, window_id and tab_id describe the target that actually received the command.",
+                     "properties": {"target_hwnd": {"type": "integer"}, "target_display": {"type": "integer"},
+                                    "display": {"type": "integer"}, "layout_epoch": {"type": "integer", "minimum": 0}, "target_epoch": {"type": "integer", "minimum": 0}, "window_id": {"type": ["integer", "string"]}, "tab_id": {"type": ["integer", "string"]}}}
       },
       "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]
     },
@@ -324,7 +331,11 @@
         "changed_rect": {"type": "array", "items": {"type": "integer"}, "maxItems": 4},
         "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
         "windows": {"type": "integer", "minimum": 0},
-        "captured": {"type": "number", "description": "When the frame's pixels were captured, on the same client clock as the frame's ts and a command result's at (never later than ts). The brain counts a frame captured after an input's at as showing that input, even when it arrives before the acknowledgement, and never one captured before. Without it the brain counts frames that arrive after the acknowledgement."}
+        "captured": {"type": "number", "description": "When the frame's pixels were captured, on the same client clock as the frame's ts and a command result's at (never later than ts). The brain counts a frame captured after an input's at as showing that input, even when it arrives before the acknowledgement, and never one captured before. Without it the brain counts frames that arrive after the acknowledgement."},
+        "layout_epoch": {"type": "integer", "minimum": 0, "description": "With desktop.targets.v1: the desktop layout epoch this frame came from."},
+        "target_epoch": {"type": "integer", "minimum": 0, "description": "With desktop.targets.v1: the target epoch this frame came from."},
+        "window_id": {"type": ["integer", "string"], "description": "With desktop.targets.v1: the window the frame shows, when it is one window."},
+        "tab_id": {"type": ["integer", "string"], "description": "With desktop.targets.v1: the browser tab the frame shows, when known."}
       },
       "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483}]
     },
@@ -478,6 +489,18 @@
                       "type": "boolean"},
         "activate": {"description": "Only with a Background `open` of a plain app or folder name that is the whole task (an instant open, or the final open of a planner task that only opened apps or folders): bring that app or folder forward (never a link or mail draft; ignored in dry-run and Guide). The brain counts the task done only when a fresh client.state names it in front. A client that cannot activate ignores it.",
                      "type": "boolean"},
+        "destination": {"description": "Only to clients whose session.create capabilities include desktop.targets.v1: the resolved display, window or tab a command is for. op switch_display changes the capture/active display, focus_window brings the named window (and tab) forward, and open opens target (or a new tab/window on display) as described by new_tab. layout_epoch and revision pair the destination with the client.targets snapshot it was resolved from; a client refuses a stale destination without steering input to another monitor.",
+                        "type": "object", "required": ["op"], "additionalProperties": false,
+                        "properties": {
+                          "op": {"enum": ["switch_display", "focus_window", "open"]},
+                          "display": {"type": ["string", "integer"]},
+                          "window_id": {"type": ["integer", "string"]},
+                          "tab_id": {"type": ["integer", "string"]},
+                          "layout_epoch": {"type": "integer", "minimum": 0},
+                          "revision": {"type": "integer", "minimum": 0},
+                          "target": {"type": "string"},
+                          "new_tab": {"type": "boolean"}
+                        }},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
@@ -655,6 +678,109 @@
         "name": {"type": "string", "maxLength": 120, "description": "Search the app's full accessibility tree beyond the 150-row table cap for visible controls matching `name`. The answer returns the numbered matches in `elements` and their registered table id in `table`."}
       },
       "examples": [{"query_id": "ax_1"}, {"query_id": "ax_2", "windows_only": true}, {"query_id": "ax_3", "focus": true, "after_cmd": "c_000000000004"}, {"query_id": "ax_4", "name": "Export"}]
+    },
+    "TargetChoice": {
+      "x-events": ["target.choice"], "x-direction": "brain-to-client",
+      "type": "object", "required": ["request_id", "prompt"], "additionalProperties": false,
+      "properties": {
+        "request_id": {"type": "string"}, "prompt": {"type": "string"},
+        "choices": {"type": "array", "items": {"type": "string"}}, "timeout_s": {"type": "number"}
+      }
+    },
+    "TargetReply": {
+      "x-events": ["target.reply"], "x-direction": "client-to-brain",
+      "type": "object", "required": ["request_id", "text"], "additionalProperties": false,
+      "properties": {"request_id": {"type": "string"}, "text": {"type": "string"}}
+    },
+    "DesktopQuery": {
+      "required": ["query_id"],
+      "x-events": ["desktop.query"], "x-direction": "brain-to-client",
+      "description": "Only sent to clients whose session.create capabilities include desktop.targets.v1. Ask the client for one client.targets snapshot, optionally filtered by display, app or site. include_tabs true is the lazy tab discovery request: the client may send tab titles for the windows it can read without changing the user's browser state.",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "query_id": {"type": "string"},
+        "display": {"type": ["string", "integer"]},
+        "app": {"type": "string"},
+        "site": {"type": "string"},
+        "include_tabs": {"type": "boolean"}
+      },
+      "examples": [{"query_id": "dq_1", "include_tabs": true}, {"query_id": "dq_2", "display": "left"}]
+    },
+    "ClientTargets": {
+      "x-events": ["client.targets"], "x-direction": "client-to-brain",
+      "description": "One desktop layout snapshot: displays, top-level windows and available browser tabs. layout_epoch increments when the monitor arrangement changes; revision increments on every snapshot. foreground_window_id is the window the user is looking at. displays[].spatial is a label such as left, center, right, main, primary, top or bottom; aliases lists other names the same display answers to. windows[].tabs is complete only when tabs_complete is true; otherwise the brain may ask once more with desktop.query include_tabs true.",
+      "type": "object",
+      "required": ["query_id", "layout_epoch", "revision", "capture_display", "foreground_window_id", "displays", "windows"],
+      "additionalProperties": false,
+      "properties": {
+        "query_id": {"type": "string"},
+        "layout_epoch": {"type": "integer", "minimum": 0},
+        "revision": {"type": "integer", "minimum": 0},
+        "capture_display": {"type": ["integer", "string", "null"]},
+        "foreground_window_id": {"type": ["integer", "string", "null"]},
+        "displays": {"type": "array", "items": {"$ref": "#/$defs/TargetDisplay"}},
+        "windows": {"type": "array", "items": {"$ref": "#/$defs/TargetWindow"}}
+      },
+      "examples": [{
+        "query_id": "tq_1",
+        "layout_epoch": 4,
+        "revision": 9,
+        "capture_display": 1,
+        "foreground_window_id": 1001,
+        "displays": [
+          {"id": 1, "gdi_index": 1, "spatial": "center", "aliases": ["center", "main", "primary"], "bounds_px": [0, 0, 1920, 1080], "work_area_px": [0, 0, 1920, 1040], "primary": true, "dpi_x": 96, "dpi_y": 96},
+          {"id": 2, "gdi_index": 2, "spatial": "left", "aliases": ["left"], "bounds_px": [-1920, 0, 1920, 1080], "work_area_px": [-1920, 0, 1920, 1040], "primary": false, "dpi_x": 96, "dpi_y": 96}
+        ],
+        "windows": [
+          {"window_id": 1001, "app": "Brave", "title": "Excalidraw Whiteboard - Brave", "bounds_px": [0, 0, 1280, 900], "display_id": 1, "foreground": true, "minimized": false, "tabs": [{"tab_id": "tab_1", "index": 0, "title": "Excalidraw Whiteboard", "selected": true}], "tabs_complete": true}
+        ]
+      }]
+    },
+    "TargetDisplay": {
+      "x-direction": "client-to-brain",
+      "type": "object",
+      "required": ["id", "gdi_index", "spatial", "aliases", "bounds_px", "work_area_px", "primary", "dpi_x", "dpi_y"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/DisplayId"},
+        "gdi_index": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "spatial": {"type": ["string", "null"]},
+        "aliases": {"type": "array", "items": {"type": "string"}},
+        "bounds_px": {"$ref": "#/$defs/Rect"},
+        "work_area_px": {"$ref": "#/$defs/Rect"},
+        "primary": {"type": "boolean"},
+        "dpi_x": {"type": "number", "exclusiveMinimum": 0},
+        "dpi_y": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "TargetWindow": {
+      "x-direction": "client-to-brain",
+      "type": "object",
+      "required": ["window_id", "app", "title", "bounds_px", "display_id", "foreground", "minimized", "tabs", "tabs_complete"],
+      "additionalProperties": false,
+      "properties": {
+        "window_id": {"type": ["integer", "string"]},
+        "app": {"type": "string"},
+        "title": {"type": "string"},
+        "bounds_px": {"$ref": "#/$defs/Rect"},
+        "display_id": {"type": ["integer", "string"]},
+        "foreground": {"type": "boolean"},
+        "minimized": {"type": "boolean"},
+        "tabs": {"type": "array", "items": {"$ref": "#/$defs/TargetTab"}},
+        "tabs_complete": {"type": "boolean"}
+      }
+    },
+    "TargetTab": {
+      "x-direction": "client-to-brain",
+      "type": "object",
+      "required": ["tab_id", "index", "title", "selected"],
+      "additionalProperties": false,
+      "properties": {
+        "tab_id": {"type": ["integer", "string"]},
+        "index": {"type": "integer", "minimum": 0},
+        "title": {"type": "string"},
+        "selected": {"type": "boolean"}
+      }
     }
   }
 }

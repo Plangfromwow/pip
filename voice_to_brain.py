@@ -721,6 +721,7 @@ class VoiceToBrain:
         self.quit = False
         self._client: _PersistentClient | None = None
         self._confirm = pc.ConfirmCoordinator()
+        self._target_choice: tuple[str, float] | None = None
         self._events = pip_report.EventRingBuffer(maxlen=80)
         self._io_lock = threading.Lock()
         self._state = threading.Lock()
@@ -822,7 +823,7 @@ class VoiceToBrain:
         # A warm process spans commands and can survive cancellation. Bind
         # each callback to one work item, including the pre-READY monitor.
         def handle(line: str) -> bool:
-            if not line.startswith("OVERLAY_"):
+            if not line.startswith(("OVERLAY_", "TARGET_CHOICE ")):
                 return False
             with self._state:
                 if self._active is not work or not self._current(work):
@@ -871,6 +872,12 @@ class VoiceToBrain:
                 self.voice.speak(overlay_line[4:].strip(), interrupt=True)
 
     def _handle_client_control(self, line: str) -> bool:
+        if line.startswith("TARGET_CHOICE "):
+            rid, _, prompt = line.removeprefix("TARGET_CHOICE ").partition(" ")
+            if rid and prompt.strip():
+                self._target_choice = (rid, time.monotonic() + 20)
+                self._handle_overlay_event(f"SAY {prompt.strip()}")
+            return True
         pending = pc.parse_overlay_confirm(line)
         if pending is not None:
             self._handoff = None
@@ -915,6 +922,7 @@ class VoiceToBrain:
             job.cancel_event.set()
 
     def _invalidate(self, *, cancel: bool = False) -> None:
+        self._target_choice = None
         self._cancel_visual()
         self._needs_window = False
         self._unsent = None
@@ -1269,6 +1277,20 @@ class VoiceToBrain:
             self._say("[voice] cancelled active task (staying awake)")
             self._emit("STATE awake cancelled")
             return
+
+        if self._target_choice:
+            if is_backchannel_utterance(text):
+                self._say(f"[voice] ignored backchannel: {text}")
+                return
+            rid, expires = self._target_choice
+            self._target_choice = None
+            if time.monotonic() < expires and self._client is not None and self._active is not None:
+                reply = " ".join((clean_command_text(text) or "").split())
+                new_task = re.match(r"(?:open|switch|draw|click|type|write|launch|go to|look at)\b", reply, re.I)
+                if reply and not new_task and len(reply.split()) <= 8 and len(reply) <= 100:
+                    self._client.send_control(self._active, f"TARGET_REPLY {rid} {reply}")
+                    return
+                self._client.send_control(self._active, f"TARGET_REPLY {rid} cancel")
 
         report_note = pip_report.parse_report_command(text)
         if report_note is not None:
@@ -1776,6 +1798,7 @@ class VoiceToBrain:
             if self._active is not work:
                 return
             self._active = None
+            self._target_choice = None
             if not self._current(work):
                 if client is not None and not client.alive:
                     self._invalidate()

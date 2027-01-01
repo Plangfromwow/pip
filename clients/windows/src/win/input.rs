@@ -59,6 +59,8 @@ const START_KEY_FRESH: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    destination: Option<super::topology::Identity>,
+    bench_hwnd: Option<isize>,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
     uia: Option<IUIAutomation>,
@@ -968,6 +970,7 @@ fn check_drive_batch(
     target: TargetBinding,
     route: Option<winlist::KeyRoute>,
     screen: keys::VirtualScreen,
+    bench_hwnd: Option<isize>,
 ) -> Result<(), String> {
     let mut at = None;
     for record in records {
@@ -976,7 +979,9 @@ fn check_drive_batch(
                 let route = route.ok_or("off_target_window")?;
                 validate_route(route, target)?;
                 // SAFETY: read-only query immediately before SendInput.
-                if unsafe { GetForegroundWindow() }.0 as isize != route.top {
+                if unsafe { GetForegroundWindow() }.0 as isize != route.top
+                    || bench_hwnd.is_some_and(|raw| raw != route.top)
+                {
                     return Err("off_target_window".into());
                 }
             }
@@ -999,7 +1004,9 @@ fn check_drive_batch(
                 } else {
                     unsafe { GetCursorPos(&mut point) }.map_err(err("cursor"))?;
                 }
-                if !owned_by(unsafe { WindowFromPoint(point) }, target) {
+                let hit = unsafe { WindowFromPoint(point) };
+                // Two disposable windows can share one browser process.
+                if !owned_by(hit, target) || bench_hwnd.is_some_and(|raw| raw != probe::root_of(hit).0 as isize) {
                     return Err("off_target_window".into());
                 }
             }
@@ -1111,9 +1118,18 @@ impl WinInput {
             &mut self.held,
             &mut |records| {
                 if let Some(t) = target
-                    && let Err(why) = check_drive_batch(records, &mut points, t, route, screen)
+                    && let Err(why) = check_drive_batch(records, &mut points, t, route, screen, self.bench_hwnd)
                 {
                     stopped = Some(why);
+                    return 0;
+                }
+                if let Some(window) = &self.destination
+                    && records
+                        .iter()
+                        .any(|r| matches!(r, Record::Key { flags, .. } if flags & keys::KEYEVENTF_KEYUP == 0))
+                    && !window.front()
+                {
+                    stopped = Some("off_target_window".to_string());
                     return 0;
                 }
                 send(records)
@@ -1136,7 +1152,51 @@ impl WinInput {
     }
 }
 
+/// Use the normal tagged Drive path and recheck the exact browser on each send.
+pub(super) fn navigate(window: &super::topology::Identity, url: Option<&str>, new_tab: bool) -> Result<(), String> {
+    use PlannedEvent::{KeyDown, KeyUp, Unicode};
+    let mut input = WinInput {
+        destination: Some(window.clone()),
+        ..Default::default()
+    };
+    let start = monitor::user_input_count();
+    let mut post = |events: &[PlannedEvent]| {
+        if start != monitor::user_input_count() || !window.front() {
+            return Err("destination lost focus".into());
+        }
+        input.drive(events, None).map(|_| ())
+    };
+    let key = if new_tab { "t" } else { "l" };
+    post(&[
+        KeyDown { key: "control".into() },
+        KeyDown { key: key.into() },
+        KeyUp { key: key.into() },
+        KeyUp { key: "control".into() },
+    ])?;
+    if let Some(url) = url {
+        std::thread::sleep(Duration::from_millis(120));
+        post(&[Unicode { text: url.into() }])?;
+        post(&[KeyDown { key: "enter".into() }, KeyUp { key: "enter".into() }])?;
+    }
+    Ok(())
+}
+
 impl Input for WinInput {
+    fn benchmark_target(&mut self, mode: Mode) -> Option<(u64, u32)> {
+        // SAFETY: read only, immediately before posting.
+        let raw = if mode == Mode::Background {
+            probe::bound_window()?.hwnd
+        } else {
+            unsafe { GetForegroundWindow() }.0 as isize
+        };
+        self.bench_hwnd = Some(raw);
+        let w = probe::raw_window(probe::hwnd(raw));
+        let [x, y, r, b] = w.bounds;
+        let ms = super::topology::layout();
+        let display = crate::topology::dominant(&ms, [x, y, r.saturating_sub(x), b.saturating_sub(y)]);
+        Some((raw as u64, display.map_or(0, |m| m.id)))
+    }
+
     fn name(&self) -> &'static str {
         "win32"
     }

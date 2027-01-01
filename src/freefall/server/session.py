@@ -16,7 +16,7 @@ from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
 
-from .. import __version__, draw, instant
+from .. import __version__, draw, instant, targeting
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
@@ -632,6 +632,8 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.pending_target = None
+        self.active_destination = None
         # The Drive ask (drive.request): the one open request id, how it was
         # answered (voice or text, when the brain heard it), the request
         # counter, and the running task's deadline (the ask's wait is added).
@@ -1226,6 +1228,12 @@ class Session:
         if not isinstance(d, dict):
             raise ValueError("invalid event data")
         match event["type"]:
+            case "client.targets":
+                if isinstance(d.get("query_id"), str):
+                    self.resolve(("desktop", d["query_id"]), d)
+            case "target.reply":
+                if self.pending_target and d.get("request_id") == self.pending_target.request_id:
+                    self.resolve(("choice", d["request_id"]), d.get("text"))
             case "media.frame.meta":
                 if type(d["seq"]) is not int or (
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
@@ -1234,7 +1242,10 @@ class Session:
                 for f in self.ring.latest(self.cfg.ring_size):
                     if f.seq == d["seq"]:
                         f.meta.update(
-                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
+                            {k: d[k] for k in (
+                                "display", "scale", "changed_rect", "region", "windows",
+                                "layout_epoch", "target_epoch", "window_id", "tab_id",
+                            ) if k in d}
                         )
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
@@ -1367,9 +1378,12 @@ class Session:
                         self.planning.killswitch.trigger(DRIVE_TURNED_OFF)
             case "computer.command.results":
                 if self.telemetry and os.environ.get("FREEFALL_BENCH_WINDOWS"):
-                    self.telemetry.event("bench_receipts", posted=sum(
-                        r.get("ok") is True for r in d["results"] if isinstance(r, dict)
-                    ))
+                    for receipt in d["results"]:
+                        if isinstance(receipt, dict):
+                            obs = receipt.get("observed")
+                            fields = {k: obs[k] for k in ("target_hwnd", "target_display")
+                                      if isinstance(obs, dict) and k in obs}
+                            self.telemetry.event("bench_receipts", posted=int(receipt.get("ok") is True), **fields)
                 for r in d["results"]:
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
@@ -1828,6 +1842,9 @@ class Session:
         delegation and MCP clients are still refused (they watch or poll the
         task they asked for), and so are instant commands and routines (they
         run as themselves, now or never)."""
+        if self.pending_target and text.strip():
+            self.resolve(("choice", self.pending_target.request_id), None)
+            self.pending_target = None
         if (
             user
             and key is None
@@ -1855,7 +1872,13 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        parsed = None
+        if (routine is None and (mode or self.mode) == "drive" and not self.private_capture
+                and "desktop.targets.v1" in self.capabilities
+                and targeting.needs_target_query(text, monitor_count=len(self.displays))):
+            parsed = targeting.parse_target_request(text)
+        direct = parsed is not None and self._target_only(parsed)
+        if parsed is None and routine is None and key is None and provider is None:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1878,11 +1901,13 @@ class Session:
                     # "type hunter2": the task title holds the value; it is stored as its length.
                     remember_typed(intent.text)
                 return self.start_instant(text, intent, mode, decider, user=user, input_id=input_id)
-        self.require_key(provider or self.cfg.provider)
+        if not direct:
+            self.require_key(provider or self.cfg.provider)
         previous = self.mode
         self.mode = mode or self.mode
         try:
-            b = self.planning_brain(provider, decider, replay=routine is not None)
+            b = (self.brain(model=NoModel()) if direct
+                 else self.planning_brain(provider, decider, replay=routine is not None))
         except Exception:
             self.mode = previous
             raise
@@ -1900,7 +1925,7 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine, input_id=input_id))
+        self.job = asyncio.create_task(self.plan(b, t, routine, input_id=input_id, parsed=parsed))
         return self.describe(t)
 
     async def start_list(self, listed, mode=None, provider=None, decider=None, user=False, typed=False):
@@ -2190,7 +2215,99 @@ class Session:
         with suppress(Exception):  # a closed connection: the app reverts on its own
             await self.emit("drive.task", task_id=task_id, request_id=rid, active=False)
 
-    async def plan(self, b, t, routine=None, logged=False, *, input_id=None):
+    @staticmethod
+    def _target_only(parsed):
+        return (parsed.is_look_only or parsed.is_open_or_switch) and not targeting._ACTION_RE.search(parsed.cleaned_task)
+
+    async def _destination(self, parsed):
+        for include_tabs in (False, True):
+            qid = uuid.uuid4().hex
+            snapshot = await self.request(("desktop", qid), "desktop.query", 5,
+                                          query_id=qid, include_tabs=include_tabs)
+            if not snapshot or any(type(snapshot.get(k)) is not int for k in ("layout_epoch", "revision")):
+                raise ValueError("I couldn't check the desktop.")
+            match = targeting.resolve_target(snapshot, parsed)
+            if not match.needs_tabs:
+                break
+        if match.status == "display_not_found":
+            raise ValueError(f"I don't see a {parsed.display_qualifier} monitor.")
+        dest = dict(op=match.op, display=match.display_id, window_id=match.window_id, tab_id=match.tab_id,
+                    layout_epoch=snapshot["layout_epoch"], revision=snapshot["revision"])
+        label = match.display_spatial
+        if match.status == "ambiguous":
+            rid = uuid.uuid4().hex
+            pending = self.pending_target = targeting.PendingTarget(
+                rid, parsed.cleaned_task, match.candidates, snapshot["layout_epoch"], snapshot["revision"],
+                time.monotonic() + 20, match.prompt or "Which one?")
+            try:
+                reply = await self.request(("choice", rid), "target.choice", 20, request_id=rid,
+                                           prompt=pending.prompt, choices=[c["key"] for c in pending.candidates],
+                                           timeout_s=20)
+                choice = targeting.match_pending_reply(pending, reply, time.monotonic())
+            finally:
+                self.pending_target = None
+            if not choice:
+                raise ValueError("I couldn't tell which one you meant.")
+            label = choice.get("display_spatial")
+            dest.update(op="focus_window", display=choice["display_id"],
+                        window_id=choice["window_id"], tab_id=choice.get("tab_id"))
+        elif match.status == "not_found":
+            from ..open_sites import site_for
+
+            target = parsed.app
+            if parsed.site:
+                target = site_for(parsed.site) or {"Excalidraw": "https://excalidraw.com"}.get(parsed.site)
+            if parsed.is_open and target and (not parsed.site or self._target_only(parsed)):
+                display = match.display_id if match.display_id is not None else snapshot.get("capture_display")
+                dest.update(op="open", target=target, display=display)
+            elif parsed.display_qualifier is None and not parsed.is_action_on_site:
+                return None, None
+            else:
+                raise ValueError(f"I couldn't find {parsed.site or parsed.app or 'that window'} on that screen.")
+        if dest["display"] is None or (dest["op"] == "focus_window" and not dest["window_id"]):
+            raise ValueError("I couldn't identify the requested window.")
+        return {k: v for k, v in dest.items() if v is not None}, label
+
+    async def _run_targeted(self, b, text, parsed):
+        from ..brain.loop import RunResult
+        from ..commands import Command
+
+        self.active_destination = None
+        try:
+            dest, label = await self._destination(parsed)
+            if dest is None:
+                if self._target_only(parsed):
+                    raise ValueError("I couldn't find that window.")
+                return await b.run(text)
+            frame = self.ring.newest() or await self.ring.wait_first(5)
+            if frame is None:
+                raise ValueError("I couldn't see the screen.")
+            self.validate_mode("drive")
+            cmd = Command("wait", {"destination": dest}, "wait 0")
+            receipt, = await b.executor.execute_batch([cmd], frame)
+            obs = getattr(receipt, "observed", None) or {}
+            if (receipt.error or any(type(obs.get(k)) is not int for k in ("layout_epoch", "target_epoch"))
+                    or any(obs.get(k) != dest[k] for k in ("display", "window_id", "tab_id", "layout_epoch") if k in dest)):
+                raise ValueError("I couldn't verify the requested destination.")
+            active = self.active_destination = {k: obs.get(k) for k in (
+                "display", "window_id", "tab_id", "layout_epoch", "target_epoch")}
+            if self._target_only(parsed):
+                return RunResult("done", summary="Switched to the requested destination.", commands=1)
+            b.active_destination = active
+            b.expected_layout_epoch = active["layout_epoch"]
+            b.expected_target_epoch = active["target_epoch"]
+            b.private_hints.append(
+                f"The requested target ({parsed.site or parsed.app or 'screen'}) is already focused on "
+                f"the {label or active['display']} monitor. Do not navigate away or switch monitors.")
+            if not await self.ring.wait_for(lambda f: f.seq > frame.seq and self.frame_hold(f) is None and all(
+                    f.meta.get(k) == active[k] for k in ("layout_epoch", "target_epoch")), 5):
+                raise ValueError("I couldn't verify a fresh view of that screen.")
+        except ValueError as exc:
+            await self.emit("say", text=str(exc))
+            return RunResult("error", error=str(exc))
+        return await b.run(text)
+
+    async def plan(self, b, t, routine=None, logged=False, *, input_id=None, parsed=None):
         """`logged`: task_start is already in the run log (an instant open
         that goes on as a planner task, run_instant)."""
         candidate = None
@@ -2206,7 +2323,8 @@ class Session:
                 self.planning = b
                 try:
                     if routine is None:
-                        result = await b.run(t.title)
+                        result = (await self._run_targeted(b, t.title, parsed) if parsed
+                                  else await b.run(t.title))
                     else:
                         result = await routines.replay(b, routine)
                         if result is None:
@@ -3208,6 +3326,7 @@ class Session:
         shutdown, Session.close); None waits until they end. A timeout alone
         could not bound it: a cancelled gather still waits for its jobs.
         `reason`: why the task stopped, for its stop record."""
+        self.pending_target = None
         self.stopping = True
         try:
             cancelled = []

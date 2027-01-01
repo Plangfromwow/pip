@@ -105,7 +105,7 @@ const APP_NAMES: [(&str, &[&str]); 7] = [
     ("calculatorapp", &["calculator", "calc", "calculatrice"]),
     (
         "systemsettings",
-        &["settings", "windows settings", "paramètres", "parametres"],
+        &["settings", "windows settings", "paramÃƒÆ’Ã‚Â¨tres", "parametres"],
     ),
     (
         "explorer",
@@ -140,7 +140,7 @@ fn names_app(name: &str, target: &str) -> bool {
 /// A key name as the planner reads it: Return or Space, under any alias.
 fn submit_key(key: &str) -> Option<&'static str> {
     match key {
-        "return" | "enter" | "ret" | "↩" => Some("return"),
+        "return" | "enter" | "ret" | "ÃƒÂ¢Ã¢â‚¬Â Ã‚Â©" => Some("return"),
         "space" | "spacebar" => Some("space"),
         _ => None,
     }
@@ -301,6 +301,11 @@ pub struct Client<T: Transport> {
     frames: VecDeque<(u32, Mapping)>,
     /// Start of the last successful grab, invalidated by input or a failed capture.
     reusable_frame: Option<Instant>,
+    target_epoch: u64,
+    active_window: Option<String>,
+    active_tab: Option<String>,
+    destination_repaint: bool,
+    benchmark_target: Option<(u64, u32)>,
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
@@ -474,6 +479,11 @@ impl<T: Transport> Client<T> {
             seq: 0,
             frames: VecDeque::new(),
             reusable_frame: None,
+            target_epoch: 0,
+            active_window: None,
+            active_tab: None,
+            destination_repaint: false,
+            benchmark_target: None,
             last_keep: None,
             guard,
             tables: VecDeque::new(),
@@ -563,6 +573,18 @@ impl<T: Transport> Client<T> {
         self.t.send_text(text)
     }
 
+    fn full_drive(&self) -> bool {
+        self.cfg.mode == Mode::Drive && self.binding().is_none()
+    }
+
+    pub(crate) fn target_reply(&mut self, request_id: String, text: String) -> Result<(), String> {
+        self.send(ev::TARGET_REPLY, &json!({ "request_id": request_id, "text": text }))
+    }
+
+    pub(crate) fn take_destination_repaint(&mut self) -> bool {
+        std::mem::take(&mut self.destination_repaint)
+    }
+
     fn binding(&self) -> Option<TargetBinding> {
         self.cfg.scope.binding()
     }
@@ -578,6 +600,9 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
+        if self.full_drive() {
+            capabilities.push("desktop.targets.v1".into());
+        }
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
@@ -682,16 +707,25 @@ impl<T: Transport> Client<T> {
             return Ok(None);
         };
         if current != display {
-            self.cfg.scope = CaptureScope::FullScreen { display };
-            self.guard = FrameGuard::new(&self.cfg.scope);
-            self.frames.clear();
-            self.reusable_frame = None;
-            self.overlay_events.push(format!(
-                "OVERLAY_MONITOR {:.0} {:.0} {:.0} {:.0}",
-                bounds[0], bounds[1], bounds[2], bounds[3]
-            ));
+            self.reset_destination(display, bounds);
         }
         Ok(Some(bounds))
+    }
+
+    fn reset_destination(&mut self, display: u32, bounds: [f64; 4]) {
+        self.b.capture.invalidate_streams();
+        self.active_window = None;
+        self.active_tab = None;
+        self.target_epoch += 1;
+        self.destination_repaint = true;
+        self.cfg.scope = CaptureScope::FullScreen { display };
+        self.guard = FrameGuard::new(&self.cfg.scope);
+        self.frames.clear();
+        self.reusable_frame = None;
+        self.overlay_events.push(format!(
+            "OVERLAY_MONITOR {:.0} {:.0} {:.0} {:.0}",
+            bounds[0], bounds[1], bounds[2], bounds[3]
+        ));
     }
 
     /// Search all monitors for a window matching `query`; if found on another monitor
@@ -868,7 +902,19 @@ impl<T: Transport> Client<T> {
             windows: plan.windows,
             captured: Some(captured),
         };
+        let mut meta = json!(meta);
+        if self.full_drive() {
+            meta["layout_epoch"] = json!(self.b.capture.layout_epoch());
+            meta["target_epoch"] = json!(self.target_epoch);
+            if let Some(id) = &self.active_window {
+                meta["window_id"] = json!(id);
+            }
+            if let Some(id) = &self.active_tab {
+                meta["tab_id"] = json!(id);
+            }
+        }
         self.send(ev::FRAME_META, &meta)?;
+        self.destination_repaint = false;
         self.frames.push_back((
             seq,
             Mapping {
@@ -985,6 +1031,28 @@ impl<T: Transport> Client<T> {
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::DesktopQuery(q) => {
+                let mut data = if self.full_drive() {
+                    self.b.capture.desktop_targets(q.include_tabs).ok()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    json!({
+                        "layout_epoch": 0, "revision": 0, "foreground_window_id": null, "displays": [], "windows": []
+                    })
+                });
+                data["query_id"] = json!(q.query_id);
+                data["capture_display"] = json!(self.cfg.scope.display());
+                self.send(ev::CLIENT_TARGETS, &data)?;
+            }
+            BrainEvent::TargetChoice(tc) => {
+                self.overlay_events.push(format!(
+                    "TARGET_CHOICE {} {}",
+                    sanitize_overlay_token(&sanitize_overlay_summary(&tc.request_id)),
+                    sanitize_overlay_summary(&tc.prompt)
+                ));
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
@@ -1138,7 +1206,8 @@ impl<T: Transport> Client<T> {
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
+            if c.destination.is_none()
+                && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
                 let now = Instant::now();
@@ -1209,7 +1278,12 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
-        let outcome = self.run(c);
+        self.benchmark_target = None;
+        let mut outcome = self.run(c);
+        if let (Ok(observed), Some((hwnd, display))) = (&mut outcome, self.benchmark_target) {
+            observed["target_hwnd"] = json!(hwnd);
+            observed["target_display"] = json!(display);
+        }
         self.last_ran = Some(c.cmd_id.clone());
         self.last_ran_at = Some(Instant::now());
         self.focus_settled = false;
@@ -1235,6 +1309,42 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        if let Some(value) = &c.destination {
+            if !self.full_drive() {
+                return Err("destination requires full-screen Drive".into());
+            }
+            safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, false)?;
+            let dest: Destination =
+                serde_json::from_value(value.clone()).map_err(|e| format!("invalid destination: {e}"))?;
+            self.b.capture.refresh();
+            let epoch = self.b.capture.layout_epoch();
+            if dest.layout_epoch.is_some_and(|e| e != epoch) {
+                return Err("stale layout_epoch".into());
+            }
+            // Even a failed foreground/tab verification may have changed the desktop.
+            let mut observed = self.b.capture.destination(&dest).inspect_err(|_| {
+                self.frames.clear();
+                self.reusable_frame = None;
+                self.active_window = None;
+                self.active_tab = None;
+                self.destination_repaint = true;
+                self.b.capture.invalidate_streams();
+            })?;
+            let display = observed["display"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("unknown display")?;
+            let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
+            self.reset_destination(display, bounds);
+            self.active_window = observed["window_id"].as_str().map(str::to_owned);
+            self.active_tab = observed["tab_id"].as_str().map(str::to_owned);
+            self.record_action();
+            observed["via"] = json!("destination");
+            observed["op"] = json!(dest.op);
+            observed["layout_epoch"] = json!(epoch);
+            observed["target_epoch"] = json!(self.target_epoch);
+            return Ok(observed);
         }
         // Drawings are shown on the client's overlay in every mode (Guide
         // included) and never post input. Only lines parsed by the x-draw
@@ -1266,6 +1376,9 @@ impl<T: Transport> Client<T> {
                 return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
             }
             // The brain's own `release all` ends a drag where the pointer is.
+            if std::env::var_os("FREEFALL_BENCH_WINDOWS").is_some() {
+                self.benchmark_target = self.b.input.benchmark_target(self.cfg.mode);
+            }
             let released = self.release(false);
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
@@ -1300,7 +1413,9 @@ impl<T: Transport> Client<T> {
             && self.cfg.mode == Mode::Drive
             && c.cmd_id
                 .rsplit_once('_')
-                .and_then(|(prefix, idx)| (prefix.starts_with('b') && idx.parse::<usize>().ok().is_some_and(|n| n > 0)).then_some(()))
+                .and_then(|(prefix, idx)| {
+                    (prefix.starts_with('b') && idx.parse::<usize>().ok().is_some_and(|n| n > 0)).then_some(())
+                })
                 .is_some();
         if mapping.is_some()
             && self.checks_frame_layout()
@@ -1393,6 +1508,9 @@ impl<T: Transport> Client<T> {
         events: &[plan::PlannedEvent],
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        if std::env::var_os("FREEFALL_BENCH_WINDOWS").is_some() {
+            self.benchmark_target = self.b.input.benchmark_target(self.cfg.mode);
+        }
         self.b.input.post(events, self.cfg.mode, target).inspect_err(|e| {
             // Part of the events may have gone out: let go of anything
             // the agent still holds before reporting the failure.
@@ -1644,8 +1762,14 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::Drive {
             self.b.capture.refresh();
             let outcome = self.b.capture.open_target(name)?;
-            if let Some(display) = outcome.display {
-                let _ = self.switch_display(display);
+            if let Some(display) = outcome.display
+                && let Some(bounds) = self.b.capture.display_bounds(display)
+            {
+                self.reset_destination(display, bounds);
+            } else {
+                self.active_window = None;
+                self.active_tab = None;
+                self.frames.clear();
             }
             // Switching to another window or tab changes what is on screen
             // even when the display did not change: never reuse a frame from
@@ -1762,6 +1886,9 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": via, "element": read_back }));
         }
         emit_element_pointer();
+        if std::env::var_os("FREEFALL_BENCH_WINDOWS").is_some() {
+            self.benchmark_target = self.b.input.benchmark_target(Mode::Background);
+        }
         let via = self.b.ax.act(target, &current, &action)?;
         // Only an action that actually focuses an element moves keyboard focus.
         // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)

@@ -93,6 +93,13 @@ fn session_with(
     c.start(Duration::from_secs(1)).unwrap();
     let create = brain.expect("session.create");
     assert_eq!(create["mode"], json!(mode.as_str()));
+    assert_eq!(
+        create["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("desktop.targets.v1")),
+        mode == Mode::Drive && !private
+    );
     (c, brain, handles)
 }
 
@@ -2055,4 +2062,92 @@ fn other_private_backends_and_dry_run_skip_frame_layout_checks() {
         assert!(h.frames_sent.borrow().is_empty(), "{mode:?}");
         assert!(h.frames_checked.borrow().is_empty(), "{mode:?}");
     }
+}
+
+#[test]
+fn desktop_targets_are_exclusive_to_full_screen_drive() {
+    for (mode, private) in [(Mode::Drive, false), (Mode::Drive, true), (Mode::DryRun, false)] {
+        let (mut c, mut brain, _) = session(mode, private);
+        brain.say(ev::DESKTOP_QUERY, json!({"query_id":"q","include_tabs":true}));
+        c.pump(T).unwrap();
+        let data = brain.expect(ev::CLIENT_TARGETS);
+        assert_eq!(data["query_id"], "q");
+        if mode == Mode::Drive && !private {
+            assert_eq!(data["windows"][0]["tabs"][0]["tab_id"], "t1");
+        } else {
+            assert_eq!(data["windows"], json!([]));
+            assert_eq!(data["displays"], json!([]));
+            assert!(data["foreground_window_id"].is_null());
+        }
+    }
+}
+
+#[test]
+fn destination_changes_invalidate_even_same_display_frames_and_tag_the_next_capture() {
+    let (transport, peer) = mem_pair();
+    let mut brain = Brain(peer);
+    let (mut backends, h) = fakes::backends(None);
+    let mut capture = fakes::FakeCapture::new();
+    capture.secondary = Some(DisplayInfo {
+        id: 2,
+        origin: [-1280., 0.],
+        ..capture.display.clone()
+    });
+    backends.capture = Box::new(capture);
+    let mut cfg = ClientConfig::new("test");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut c = Client::new(cfg, transport, backends);
+    brain.say(ev::SESSION_CREATED, json!({"session":"s_1","brain":"test"}));
+    c.start(T).unwrap();
+    brain.expect(ev::SESSION_CREATE);
+    capture_frames(&mut c, &mut brain, 1);
+    brain.say(ev::DESKTOP_QUERY, json!({"query_id":"q","include_tabs":true}));
+    c.pump(T).unwrap();
+    brain.expect(ev::CLIENT_TARGETS);
+    for (i, dest) in [
+        json!({"op":"switch_display","display":2,"layout_epoch":1}),
+        json!({"op":"focus_window","window_id":"w1","tab_id":"t1","layout_epoch":1}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"dest","line":"noop","destination":dest}]),
+        );
+        let obs = &result[0]["observed"];
+        assert_eq!(obs["target_epoch"], i + 1, "{result:?}");
+        assert_eq!(obs["via"], "destination");
+        assert_eq!(c.take_overlay_events(), ["OVERLAY_MONITOR -1280 0 1280 800"]);
+        let stale = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"old","frame_seq":i+1,"line":"click 12 34"}]),
+        );
+        assert_eq!(stale[0]["error"], "no_frame_mapping");
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        let meta = brain.expect(ev::FRAME_META);
+        assert_eq!(meta["display"], 2);
+        assert_eq!(meta["layout_epoch"], 1);
+        assert_eq!(meta["target_epoch"], i + 1);
+        assert_eq!(meta["window_id"], dest["window_id"]);
+        assert_eq!(meta["tab_id"], dest["tab_id"]);
+    }
+    for bad in [
+        json!({"op":"switch_display","display":1,"layout_epoch":99}),
+        json!({"op":"focus_window","window_id":"stale"}),
+        json!({"op":"focus_window","window_id":"w1","revision":0}),
+    ] {
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"bad","line":"press a","destination":bad}]),
+        );
+        assert_eq!(r[0]["ok"], false);
+        assert!(c.take_overlay_events().is_empty());
+    }
+    assert!(h.posted.borrow().is_empty());
 }

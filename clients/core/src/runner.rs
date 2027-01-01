@@ -664,6 +664,7 @@ enum StdinControl {
     Approve(String),
     Deny(String),
     CancelTask,
+    TargetReply(String, String),
     LiveStart { provider: Option<String>, speak: bool },
     LiveStop,
     Audio(Vec<u8>),
@@ -708,7 +709,11 @@ fn parse_stdin_control(raw: &str) -> Option<StdinControl> {
     };
     match verb.to_ascii_uppercase().as_str() {
         "QUIT" | "EXIT" if rest.is_empty() => Some(StdinControl::Quit),
-        "CANCEL_TASK" if rest.is_empty() => Some(StdinControl::CancelTask),
+        "TARGET_REPLY" => {
+            let (id, text) = rest.split_once(char::is_whitespace)?;
+            (!text.trim().is_empty()).then(|| StdinControl::TargetReply(id.into(), text.trim().into()))
+        }
+        "STOP" | "CANCEL" | "CANCEL_TASK" if rest.is_empty() => Some(StdinControl::CancelTask),
         "APPROVE" if !rest.is_empty() => Some(StdinControl::Approve(rest.to_string())),
         "DENY" if !rest.is_empty() => Some(StdinControl::Deny(rest.to_string())),
         "LIVE_STOP" => rest.is_empty().then_some(StdinControl::LiveStop),
@@ -767,7 +772,9 @@ fn drain_live_events<T: Transport>(
             output(format!("say: {s}"));
         }
         let flushed = flush_overlay_events(c, output);
-        if matches!(&event, Some(BrainEvent::Commands(_))) {
+        if c.take_destination_repaint() {
+            *live_post_act_due = Some(Instant::now());
+        } else if matches!(&event, Some(BrainEvent::Commands(_))) {
             *live_post_act_due = Some(Instant::now() + repaint);
         }
         if let Some(BrainEvent::LiveState(ls)) = &event
@@ -862,6 +869,10 @@ fn run_stdin_loop_with_rx<T: Transport>(
                     Some(StdinControl::CancelTask) => {
                         let _ = c.cancel_task();
                         flush_overlay_events(c, output);
+                        continue;
+                    }
+                    Some(StdinControl::TargetReply(id, text)) => {
+                        c.target_reply(id, text)?;
                         continue;
                     }
                     Some(StdinControl::Approve(id)) => {
@@ -1176,10 +1187,12 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
     let mut own = OwnTask::default();
     loop {
         if let Some(ctx) = control.as_mut() {
+            let mut replies = Vec::new();
             loop {
                 match ctx.rx.try_recv() {
                     Ok(raw) => match parse_stdin_control(&raw) {
                         None => {}
+                        Some(StdinControl::TargetReply(id, text)) => replies.push((id, text)),
                         Some(StdinControl::Approve(id)) => {
                             c.resolve_confirm(&id, true)?;
                             flush_overlay_events(c, ctx.output);
@@ -1216,6 +1229,10 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
                         return Err("stdin closed".into());
                     }
                 }
+            }
+            // A stop or cancellation in the same drain supersedes any reply.
+            for (id, text) in replies {
+                c.target_reply(id, text)?;
             }
             c.expire_confirm()?;
             flush_overlay_events(c, ctx.output);
@@ -1293,12 +1310,16 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
             };
             response = Some(now.saturating_add(delay));
         }
+        let destination_repaint = c.take_destination_repaint();
         if window_changed() {
             // Minimized or moved away: the capture finds no window and sends
             // the hold. Still never two frames back to back (`due`).
             response = Some(response.map_or(now, |at| at.min(now)));
         }
-        if now >= due(response) {
+        if destination_repaint || now >= due(response) {
+            if destination_repaint {
+                response = None;
+            }
             c.poll_user()?;
             if c.stopped() {
                 return Ok(None);
@@ -2729,6 +2750,67 @@ mod tests {
         while let Some(Incoming::Text(line)) = brain.recv(Duration::ZERO).unwrap() {
             assert!(!line.contains(ev::INPUT_TEXT_APPEND));
         }
+    }
+
+    #[test]
+    fn target_choice_round_trip_while_task_is_active() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s"),
+                0.,
+                1,
+                &json!({"session":"s","brain":"test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        brain.recv(Duration::ZERO).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send("open board".into()).unwrap();
+        let stop = tx.clone();
+        let peer = std::thread::spawn(move || {
+            loop {
+                let Some(msg) = brain.recv(Duration::from_secs(2)).unwrap() else {
+                    panic!("no reply")
+                };
+                let Incoming::Text(t) = msg else { continue };
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == ev::INPUT_TEXT_APPEND {
+                    brain
+                        .send_text(encode(
+                            ev::TARGET_CHOICE,
+                            Some("s"),
+                            0.,
+                            2,
+                            &json!({"request_id":"q1","prompt":"Which\n board?"}),
+                        ))
+                        .unwrap();
+                } else if v["type"] == ev::TARGET_REPLY {
+                    assert_eq!(v["data"], json!({"request_id":"q1","text":"the left one"}));
+                    stop.send("QUIT".into()).unwrap();
+                    break;
+                }
+            }
+        });
+        run_stdin_loop_with_rx(
+            &mut c,
+            Duration::from_secs(2),
+            Duration::from_millis(30),
+            &mut || false,
+            &rx,
+            &mut |s| {
+                if s == "TARGET_CHOICE q1 Which board?" {
+                    tx.send("TARGET_REPLY q1 the left one".into()).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        peer.join().unwrap();
     }
 
     #[test]

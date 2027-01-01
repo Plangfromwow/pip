@@ -121,6 +121,7 @@ struct LiveState {
     motion: Option<Motion>,
     response: Option<(String, Instant)>,
     default_target: VirtualBounds,
+    layout: Vec<freefall_windows::topology::MonitorInfo>,
     last_tick: Instant,
 }
 
@@ -138,6 +139,7 @@ impl LiveState {
             motion: None,
             response: None,
             default_target: target,
+            layout: Vec::new(),
             last_tick: now,
         }
     }
@@ -648,43 +650,9 @@ fn offset_overlay_item(item: OverlayItem, ox: f32, oy: f32) -> OverlayItem {
 
 /// The overlay spans the desktop. Park on the requested display, but follow
 /// virtual pointer events onto the monitor that actually contains their target.
-fn monitor_for_point(point: (f32, f32), fallback: VirtualBounds) -> VirtualBounds {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint};
-        let (x, y) = point;
-        if !(fallback.x as f32..(fallback.x + fallback.width) as f32).contains(&x)
-            || !(fallback.y as f32..(fallback.y + fallback.height) as f32).contains(&y)
-        {
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: local output buffer and a monitor handle from the same point lookup.
-            unsafe {
-                let mon = MonitorFromPoint(
-                    POINT {
-                        x: x as i32,
-                        y: y as i32,
-                    },
-                    MONITOR_DEFAULTTONULL,
-                );
-                if !mon.is_invalid() && GetMonitorInfoW(mon, &mut info).as_bool() {
-                    let r = info.rcMonitor;
-                    return VirtualBounds {
-                        x: r.left,
-                        y: r.top,
-                        width: r.right - r.left,
-                        height: r.bottom - r.top,
-                    };
-                }
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = point;
-    fallback
+fn monitor_for_point(layout: &[freefall_windows::topology::MonitorInfo], point: (f32, f32), fallback: VirtualBounds) -> VirtualBounds {
+    freefall_windows::topology::dominant(layout, [point.0.floor() as i32, point.1.floor() as i32, 1, 1])
+        .map_or(fallback, |m| as_bounds(m.bounds_px))
 }
 
 fn place_tag(
@@ -969,7 +937,7 @@ impl LiveState {
         let point = self.motion.as_ref().map(|m| m.point(now))
             .or_else(|| self.focus.as_ref().map(|f| f.point))
             .or(self.last_point);
-        let monitor = point.map_or(target, |p| monitor_for_point(p, target));
+        let monitor = point.map_or(target, |p| monitor_for_point(&self.layout, p, target));
         if let Some(c) = self.confirm.as_ref().filter(|c| !c.is_expired(now)) {
             let prompt = format!("Say “allow” or “cancel”  ·  Cancels in {}s", c.remaining_secs_ceil(now));
             return Some(place_tag(bounds, monitor, point, TagIcon::Shield, &c.summary, &prompt));
@@ -1140,89 +1108,21 @@ fn parse_args() -> Result<CliArgs, String> {
 
 #[cfg(windows)]
 fn resolve_target_display(display: Option<usize>) -> (VirtualBounds, String) {
-    use windows::Win32::Foundation::{LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-    };
-    use windows::core::BOOL;
+    target_for_layout(display, &freefall_windows::win::topology::layout())
+}
 
-    struct MonEntry {
-        device: String,
-        bounds: VirtualBounds,
-        is_primary: bool,
-    }
+fn as_bounds([x, y, width, height]: [i32; 4]) -> VirtualBounds {
+    VirtualBounds { x, y, width, height }
+}
 
-    const MONITORINFOF_PRIMARY: u32 = 1;
-
-    unsafe extern "system" fn collect_cb(
-        m: HMONITOR,
-        _hdc: HDC,
-        _rc: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        // SAFETY: `data` points to `Vec<MonEntry>` alive for the EnumDisplayMonitors call.
-        let out = unsafe { &mut *(data.0 as *mut Vec<MonEntry>) };
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        // SAFETY: valid HMONITOR and sized MONITORINFOEXW whose first field is MONITORINFO.
-        if unsafe { GetMonitorInfoW(m, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }
-            .as_bool()
-        {
-            let rc = info.monitorInfo.rcMonitor;
-            let len = info
-                .szDevice
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(info.szDevice.len());
-            let device = String::from_utf16_lossy(&info.szDevice[..len]);
-            let bounds = VirtualBounds {
-                x: rc.left,
-                y: rc.top,
-                width: (rc.right - rc.left).max(1),
-                height: (rc.bottom - rc.top).max(1),
-            };
-            let is_primary = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
-            out.push(MonEntry {
-                device,
-                bounds,
-                is_primary,
-            });
-        }
-        BOOL(1)
-    }
-
-    let mut monitors: Vec<MonEntry> = Vec::new();
-    // SAFETY: callback only appends to `monitors`, which outlives this call.
-    let _ = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect_cb),
-            LPARAM(&mut monitors as *mut _ as isize),
-        )
-    };
-
-    if let Some(n) = display {
-        let wanted = format!(r"\\.\DISPLAY{n}");
-        if let Some(entry) = monitors
-            .iter()
-            .find(|e| e.device.eq_ignore_ascii_case(&wanted))
-        {
-            return (entry.bounds, entry.device.clone());
-        }
-        if let Some(entry) = monitors.get(n - 1) {
-            return (entry.bounds, entry.device.clone());
-        }
-        eprintln!(
-            "freefall-overlay-live: display {n} not found ({} monitor(s) enumerated); falling back to primary",
-            monitors.len()
-        );
-    }
-
-    if let Some(primary) = monitors.iter().find(|e| e.is_primary) {
-        return (primary.bounds, primary.device.clone());
-    }
-    (primary_monitor_rect(), "primary".into())
+#[cfg(windows)]
+fn target_for_layout(display: Option<usize>, monitors: &[freefall_windows::topology::MonitorInfo]) -> (VirtualBounds, String) {
+    use freefall_windows::topology::{resolve, DisplayKey};
+    display.and_then(|n| u32::try_from(n).ok())
+        .and_then(|n| resolve(monitors, DisplayKey::Gdi(n)).or_else(|| resolve(monitors, DisplayKey::Id(n))))
+        .or_else(|| resolve(monitors, DisplayKey::Alias("primary")))
+        .map(|m| (as_bounds(m.bounds_px), m.device_key.clone()))
+        .unwrap_or_else(|| (primary_monitor_rect(), "primary".into()))
 }
 
 #[cfg(not(windows))]
@@ -1326,10 +1226,13 @@ fn run() -> Result<(), String> {
         use std::sync::mpsc::{self, RecvTimeoutError};
         use freefall_windows::win::overlay::OverlayHandle;
 
-        let (target, target_label) = resolve_target_display(args.display);
+        let layout = freefall_windows::win::topology::layout();
+        let (target, target_label) = target_for_layout(args.display, &layout);
+        let mut refresh = Instant::now() + Duration::from_secs(1);
         let mut overlay = OverlayHandle::spawn()?;
-        let bounds = overlay.bounds();
+        let mut bounds = overlay.bounds();
         let mut state = LiveState::new(target, Instant::now());
+        state.layout = layout;
         overlay.update(state.build_snapshot_at(bounds, Instant::now()));
         eprintln!(
             "freefall-overlay-live: ready on virtual {:?}, target {target_label} {:?}",
@@ -1357,7 +1260,7 @@ fn run() -> Result<(), String> {
 
         let mut should_quit = false;
         while !should_quit {
-            let timeout = state.next_timeout(Instant::now());
+            let timeout = state.next_timeout(Instant::now()).min(refresh.saturating_duration_since(Instant::now()));
             let mut need_draw = false;
             match rx.recv_timeout(timeout) {
                 Ok(Some(line)) => match parse_line(&line) {
@@ -1400,6 +1303,31 @@ fn run() -> Result<(), String> {
             }
 
             let tick_now = Instant::now();
+            if tick_now >= refresh {
+                refresh = tick_now + Duration::from_secs(1);
+                let fresh = freefall_windows::win::topology::layout();
+                if let Some(rect) = freefall_windows::topology::virtual_bounds(&fresh) {
+                    let canvas = as_bounds(rect);
+                    if canvas != bounds {
+                        let replacement = OverlayHandle::spawn_for_bounds(canvas)?;
+                        overlay.shutdown();
+                        overlay = replacement;
+                        bounds = overlay.bounds();
+                        need_draw = true;
+                    }
+                    if state.layout != fresh {
+                        // Preserve the live MONITOR selection across taskbar, DPI and origin changes.
+                        let target = state.layout.iter()
+                            .find(|m| as_bounds(m.bounds_px) == state.default_target)
+                            .and_then(|old| fresh.iter().find(|m| m.device_key == old.device_key))
+                            .map(|m| as_bounds(m.bounds_px))
+                            .unwrap_or_else(|| target_for_layout(args.display, &fresh).0);
+                        state.apply_at(LiveCmd::Monitor(target), tick_now);
+                        state.layout = fresh;
+                        need_draw = true;
+                    }
+                }
+            }
             if state.tick(tick_now) {
                 need_draw = true;
             }

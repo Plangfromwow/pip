@@ -27,6 +27,9 @@ from freefall.server.session import HEADER, MODES, Session
 
 SPEC_NAME = "protocol/freefall-protocol.v1.json"
 C2B, B2C = "client-to-brain", "brain-to-client"
+# Windows-only capabilities are absent from Protocol.swift.
+WINDOWS_C2B = {"client.targets", "target.reply"}
+WINDOWS_B2C = {"desktop.query", "target.choice"}
 
 
 def repo_root() -> Path:
@@ -164,12 +167,14 @@ def emitted_by_brain() -> dict[str, list[tuple[str, set[str] | None]]]:
 
 
 def test_brain_receives_exactly_the_client_events():
-    assert received_by_brain() == set(events(C2B))
+    c2b = set(events(C2B))
+    assert received_by_brain() == c2b
 
 
 def test_brain_emits_exactly_the_brain_events_with_known_fields():
     emitted = emitted_by_brain()
-    assert set(emitted) == set(events(B2C))
+    b2c = set(events(B2C))
+    assert set(emitted) == b2c
     for kind, sites in emitted.items():
         schema = DEFS[events(B2C)[kind]]
         props, required = set(schema["properties"]), set(schema.get("required", []))
@@ -407,8 +412,61 @@ def compatible(swift: str, types: set[str] | None) -> bool:
 
 def test_swift_declares_the_same_events():
     names = swift_event_names(swift_source())
-    assert names[C2B] == set(events(C2B))
-    assert names[B2C] == set(events(B2C))
+    assert names[C2B] == set(events(C2B)) - WINDOWS_C2B
+    assert names[B2C] == set(events(B2C)) - WINDOWS_B2C
+
+
+def test_desktop_targeting_schema_events_validate():
+    assert "desktop.targets.v1" in SPEC["x-capabilities"]
+
+    query = {"query_id": "dq_1", "display": "left", "app": "Brave", "site": "Excalidraw", "include_tabs": True}
+    assert not errors(envelope("desktop.query", query))
+    assert errors(envelope("desktop.query", {"display": 2}))
+    assert not errors(envelope("target.choice", dict(request_id="r", prompt="Which?", choices=["left"], timeout_s=20)))
+    assert errors(envelope("target.choice", dict(request_id="r", prompt="Which?", choices=[{}])))
+    assert not errors(envelope("target.reply", dict(request_id="r", text="left")))
+    assert errors(envelope("target.reply", dict(text="left")))
+
+    snapshot = DEFS["ClientTargets"]["examples"][0]
+    assert not errors(envelope("client.targets", snapshot))
+    assert errors(envelope("client.targets", {"query_id": "q"}))  # missing required snapshot fields
+
+    command = {
+        "cmds": [
+            {
+                "cmd_id": "c1",
+                "line": "open Excalidraw",
+                "destination": {
+                    "op": "open",
+                    "display": "left",
+                    "window_id": 1001,
+                    "tab_id": "tab_1",
+                    "layout_epoch": 4,
+                    "revision": 9,
+                    "target": "Excalidraw",
+                    "new_tab": True,
+                },
+            }
+        ]
+    }
+    assert not errors(envelope("computer.commands", command))
+    assert errors(
+        envelope("computer.commands", {"cmds": [{"cmd_id": "c1", "line": "x", "destination": {"op": "steal"}}]})
+    )
+
+    meta = {"seq": 1, "display": 2, "layout_epoch": 4, "target_epoch": 7, "window_id": 1001, "tab_id": "tab_1"}
+    assert not errors(envelope("media.frame.meta", meta))
+    result = {
+        "results": [
+            {
+                "cmd_id": "c1",
+                "ok": True,
+                "at": 1.0,
+                "observed": {"via": "dry-run", "layout_epoch": 4, "target_epoch": 7, "window_id": 1001, "tab_id": "tab_1"},
+            }
+        ]
+    }
+    assert not errors(envelope("computer.command.results", result))
 
 
 def test_swift_codable_fields_agree_with_the_spec():

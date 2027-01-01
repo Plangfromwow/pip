@@ -10,7 +10,7 @@
 pub mod brain;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+pub use serde_json::{Value, json};
 
 pub const SESSION_PATH: &str = "/v1/session";
 pub const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
@@ -41,7 +41,11 @@ pub mod ev {
     /// TODO(draw): drawing feedback (docs/draw.md); sent only by clients with
     /// the `draw` capability, which this client does not have yet.
     pub const DRAW_EVENT: &str = "draw.event";
+    pub const CLIENT_TARGETS: &str = "client.targets";
+    pub const TARGET_REPLY: &str = "target.reply";
     // brain -> client
+    pub const DESKTOP_QUERY: &str = "desktop.query";
+    pub const TARGET_CHOICE: &str = "target.choice";
     pub const SESSION_CREATED: &str = "session.created";
     pub const LABEL_UPDATED: &str = "computer.label.updated";
     pub const COMMANDS: &str = "computer.commands";
@@ -71,7 +75,9 @@ pub mod ev {
     pub const AX_QUERY: &str = "ax.query";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 20] = [
+pub const CLIENT_TO_BRAIN: [&str; 22] = [
+    ev::CLIENT_TARGETS,
+    ev::TARGET_REPLY,
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
     ev::INPUT_AUDIO_END,
@@ -93,7 +99,9 @@ pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 20] = [
+pub const BRAIN_TO_CLIENT: [&str; 22] = [
+    ev::DESKTOP_QUERY,
+    ev::TARGET_CHOICE,
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -162,8 +170,8 @@ impl Mode {
 /// (ctrl shortcuts on Windows and Linux, cmd on macOS).
 pub const PLATFORMS: [&str; 3] = ["macos", "windows", "linux"];
 
-/// The platform a client binary declares, from its name: "freefall-windows/…"
-/// is windows, "freefall-linux/…" linux. Other names (tests) declare none and
+/// The platform a client binary declares, from its name: "freefall-windows/Ã¢â‚¬Â¦"
+/// is windows, "freefall-linux/Ã¢â‚¬Â¦" linux. Other names (tests) declare none and
 /// the brain assumes macOS.
 pub fn platform_of(client_name: &str) -> Option<&'static str> {
     let base = client_name.split('/').next().unwrap_or_default();
@@ -453,6 +461,8 @@ pub struct ElementRef {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct WireCommand {
     pub cmd_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Value>,
     pub line: String,
     #[serde(default)]
     pub seq: Option<u32>,
@@ -548,9 +558,42 @@ fn lenient_notes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, 
     })
 }
 
-/// A decoded brain event. Events this skeleton does not act on stay `Other`.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct DesktopQuery {
+    pub query_id: String,
+    pub display: Option<Value>,
+    pub app: Option<String>,
+    pub site: Option<String>,
+    #[serde(default)]
+    pub include_tabs: bool,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct TargetChoice {
+    pub request_id: String,
+    pub prompt: String,
+    pub choices: Option<Vec<String>>,
+    pub timeout_s: Option<f64>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Destination {
+    pub op: String,
+    pub display: Option<Value>,
+    pub window_id: Option<String>,
+    pub tab_id: Option<String>,
+    pub layout_epoch: Option<u64>,
+    pub revision: Option<u64>,
+    pub target: Option<String>,
+    #[serde(default)]
+    pub new_tab: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
+/// A decoded brain event. Unhandled events stay `Other`.
 pub enum BrainEvent {
+    DesktopQuery(DesktopQuery),
+    TargetChoice(TargetChoice),
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
@@ -592,6 +635,8 @@ impl BrainEvent {
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
+            ev::DESKTOP_QUERY => BrainEvent::DesktopQuery(data(&env)?),
+            ev::TARGET_CHOICE => BrainEvent::TargetChoice(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),

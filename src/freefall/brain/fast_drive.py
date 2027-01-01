@@ -20,7 +20,7 @@ from .drive_plan import (
     ParsedPlan,
     browser_navigation,
     build_turn_prompt,
-    compile_actions,
+    compile_turn,
     parse_plan_response,
 )
 from .drive_verify import verify_completion
@@ -111,7 +111,13 @@ class FastDriveBrain:
         frame_ready=None,
         say_fn=None,
         stopping=None,
+        active_destination=None,
+        expected_layout_epoch=None,
+        expected_target_epoch=None,
     ):
+        self.active_destination = active_destination
+        self.expected_layout_epoch = expected_layout_epoch
+        self.expected_target_epoch = expected_target_epoch
         self.provider = provider
         self.escalation_provider = escalation_provider
         self.executor = executor
@@ -199,6 +205,10 @@ class FastDriveBrain:
         return None
 
     def _frame_ready(self, frame: Frame) -> bool:
+        if self.expected_layout_epoch is not None and frame.meta.get("layout_epoch") != self.expected_layout_epoch:
+            return False
+        if self.expected_target_epoch is not None and frame.meta.get("target_epoch") != self.expected_target_epoch:
+            return False
         if self.frame_ready is None:
             return True
         try:
@@ -225,10 +235,13 @@ class FastDriveBrain:
             wait_for = getattr(self.ring, "wait_for", None)
             if callable(wait_for):
                 try:
-                    result = wait_for(lambda f: self._frame_ready(f), 5.0)
+                    # FrameRing scans oldest first. A prior matching frame must
+                    # never mask a newer JPEG waiting for its metadata.
+                    minimum = frame.seq
+                    result = wait_for(lambda f: f.seq >= minimum and self._frame_ready(f), 5.0)
                     if inspect.isawaitable(result):
                         result = await result
-                    if result is not None and hasattr(result, "seq"):
+                    if result is not None and getattr(result, "seq", -1) >= minimum and self._frame_ready(result):
                         return result
                 except Exception:
                     pass
@@ -280,6 +293,14 @@ class FastDriveBrain:
         return newest if newest is not None and ready(newest) else None
 
     # -------------------------------------------------------------- execution
+    def _accept_destination(self, result):
+        obs = getattr(result, "observed", None) or {}
+        if any(type(obs.get(k)) is not int for k in ("layout_epoch", "target_epoch")):
+            raise ValueError("Unverified display change")
+        self.active_destination = obs
+        self.expected_layout_epoch = obs["layout_epoch"]
+        self.expected_target_epoch = obs["target_epoch"]
+
     async def _execute_commands(self, commands: list[Command], frame: Frame) -> list[str] | None:
         """Run commands directly (no SafetyGate). Return errors, or None on stop."""
         if not commands:
@@ -309,6 +330,8 @@ class FastDriveBrain:
                 results = [result]
             if results:
                 self._last_receipt = getattr(results[-1], "posted_client_t", None)
+                if commands[0].args.get("destination") and not _result_error(results[0]):
+                    self._accept_destination(results[0])
             stop_index: int | None = None
             for index, item in enumerate(results):
                 if _is_user_stop(item):
@@ -349,6 +372,8 @@ class FastDriveBrain:
                 self.confirmed.append(f"{cmd.raw} (interrupted by user)")
                 return None
             err = _result_error(result)
+            if not err and cmd.args.get("destination"):
+                self._accept_destination(result)
             self.confirmed.append(cmd.raw if not err else f"{cmd.raw} (error: {err})")
             self._commands_run += 1
             if self._is_stopping():
@@ -466,9 +491,10 @@ class FastDriveBrain:
                     self.said.append(say)
                     await self._say(say)
 
+                destination = None
                 if plan.actions:
                     actions = browser_navigation(plan.actions, task)
-                    command_lines = compile_actions(actions, frame.width, frame.height)
+                    command_lines, destination = compile_turn(actions, frame.width, frame.height)
                 else:
                     command_lines = list(plan.commands)
 
@@ -477,6 +503,8 @@ class FastDriveBrain:
                 for line in command_lines:
                     parsed = parse_line(line, width=frame.width, height=frame.height)
                     if isinstance(parsed, Command):
+                        if destination:
+                            parsed.args["destination"] = destination
                         commands.append(parsed)
                     elif parsed is not None:
                         reason = getattr(parsed, "reason", "invalid command")
@@ -503,6 +531,14 @@ class FastDriveBrain:
                 # Planning can span several regular captures. Only a later
                 # frame can represent the effects of this command batch.
                 before_frame = self._newest() or frame
+                if self.expected_target_epoch is not None or self.expected_layout_epoch is not None:
+                    if not self._frame_ready(before_frame):
+                        before_frame = await self._fresh_ready_frame()
+                    if before_frame is None:
+                        return RunResult("unverified", summary="The target changed before dispatch.", turns=turn)
+                    if destination:
+                        feedback.append("Stay on the already focused target.")
+                        continue
                 before_seq = before_frame.seq
                 self._last_receipt = None
                 sent_at = self.clock.now()

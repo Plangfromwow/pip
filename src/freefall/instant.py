@@ -446,6 +446,11 @@ def match(
     """
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
+    if re.search(r"\b(?:display|screen|monitor)\b", text, re.I):
+        from .targeting import needs_target_query
+
+        if needs_target_query(text):
+            return None
     # Do this before stripping sentence punctuation: a final dot or ! may
     # belong to the address. Keep multi-part requests on the planner path.
     request = _POLITE.sub("", text.strip())

@@ -15,9 +15,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::topology::{Identity, Targets, is_browser};
+use crate::topology::{DesktopSnapshot, DisplayKey, MonitorInfo, resolve};
 use freefall_client_core::backend::{Capture, Frame, OpenOutcome};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo, black_out};
-use freefall_client_core::protocol::DisplayInfo;
+use freefall_client_core::protocol::{Destination, DisplayInfo, Value, json};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -25,7 +27,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -33,16 +35,15 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, MONITORINFOF_PRIMARY,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
-use windows::core::{BOOL, IInspectable, Interface};
+use windows::core::{IInspectable, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
@@ -183,8 +184,12 @@ struct Stream {
 
 impl Stream {
     fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
+        Self::open_with_cursor(d3d, item, true)
+    }
+
+    fn open_with_cursor(d3d: &D3d, item: GraphicsCaptureItem, cursor: bool) -> Result<Stream, String> {
         let size = item.Size().map_err(err("item size"))?;
-        let (pool, session, newest) = Self::start(d3d, &item, size)?;
+        let (pool, session, newest) = Self::start(d3d, &item, size, cursor)?;
         Ok(Stream {
             item,
             pool,
@@ -197,7 +202,7 @@ impl Stream {
         })
     }
 
-    fn start(d3d: &D3d, item: &GraphicsCaptureItem, size: SizeInt32) -> Result<Running, String> {
+    fn start(d3d: &D3d, item: &GraphicsCaptureItem, size: SizeInt32, cursor: bool) -> Result<Running, String> {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, BUFFERS, size)
             .map_err(err("frame pool"))?;
         // Windows keeps the frames nobody took and drops every new one once
@@ -223,6 +228,11 @@ impl Stream {
         ))
         .map_err(err("frame handler"))?;
         let session = pool.CreateCaptureSession(item).map_err(err("session"))?;
+        if !cursor {
+            session
+                .SetIsCursorCaptureEnabled(false)
+                .map_err(err("disable cursor"))?;
+        }
         session.StartCapture().map_err(err("start"))?;
         Ok((pool, session, newest))
     }
@@ -272,7 +282,7 @@ impl Stream {
                         self.close();
                         self.last = None;
                         self.regrown = Some(content);
-                        let (pool, session, newest) = Self::start(d3d, &self.item, content)?;
+                        let (pool, session, newest) = Self::start(d3d, &self.item, content, true)?;
                         (self.pool, self.session, self.newest, self.size) = (pool, session, newest, content);
                         self.waiting = true;
                         deadline = Instant::now() + FIRST_FRAME_WAIT;
@@ -323,58 +333,14 @@ impl Drop for Stream {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Monitor {
-    handle: HMONITOR,
-    /// `[left, top, right, bottom]`, physical pixels.
-    rect: [i32; 4],
-    /// Windows GDI device name, e.g. `\\.\DISPLAY3`.
-    device: String,
-}
-
-unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the &mut Vec<(HMONITOR, bool, RECT, String)> passed below.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, bool, RECT, String)>) };
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: valid monitor handle from the enumeration and a sized MONITORINFOEXW whose first field is MONITORINFO.
-    if unsafe { GetMonitorInfoW(m, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }.as_bool() {
-        let len = info
-            .szDevice
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(info.szDevice.len());
-        let device = String::from_utf16_lossy(&info.szDevice[..len]);
-        out.push((
-            m,
-            info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-            info.monitorInfo.rcMonitor,
-            device,
-        ));
-    }
-    BOOL(1)
-}
-
-/// Monitors, the primary first: display 1 is the primary monitor.
-fn monitors() -> Vec<Monitor> {
-    let mut found: Vec<(HMONITOR, bool, RECT, String)> = Vec::new();
-    // SAFETY: the callback only pushes into `found`, which outlives the call.
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
-    found.sort_by_key(|(_, primary, r, _)| (!primary, r.left, r.top));
-    found
-        .into_iter()
-        .map(|(handle, _, r, device)| Monitor {
-            handle,
-            rect: [r.left, r.top, r.right, r.bottom],
-            device,
-        })
-        .collect()
-}
+use super::topology::{Monitor, monitors};
 
 pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
+    layout_epoch: u64,
+    targets: Targets,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
@@ -412,11 +378,36 @@ impl WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
             monitors,
+            layout_epoch: 1,
+            targets: Targets::default(),
             streams: HashMap::new(),
             target,
             mask_check: Cell::new(None),
             max_edge: max_edge.unwrap_or(frame::MAX_EDGE).clamp(160, frame::MAX_EDGE),
         })
+    }
+
+    /// A fresh, cursor-free stream. Inspect frame metadata without copying pixels to the CPU.
+    pub(crate) fn check_monitor(expected: &crate::topology::MonitorInfo) -> Result<bool, String> {
+        let capture = Self::new(None)?;
+        let Some(m) = capture.monitors.iter().find(|m| m.info == *expected) else {
+            return Ok(false);
+        };
+        let interop = Self::interop()?;
+        // SAFETY: the handle came from this capture's fresh enumeration.
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
+        let stream = Stream::open_with_cursor(&capture.d3d, item, false)?;
+        let deadline = Instant::now() + FIRST_FRAME_WAIT;
+        while Instant::now() < deadline {
+            if let Some(frame) = stream.take() {
+                let size = frame.ContentSize().map_err(err("content size"));
+                let _ = frame.Close();
+                let size = size?;
+                return Ok([size.Width, size.Height] == expected.bounds_px[2..]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(NO_FRAME.into())
     }
 
     pub(crate) fn set_target(&mut self, target: TargetBinding) {
@@ -452,6 +443,11 @@ impl WinCapture {
         let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
         for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
             self.streams.remove(&key);
+        }
+        if fresh != self.monitors {
+            self.layout_epoch += 1;
+            self.targets.windows.clear();
+            self.targets.tabs.clear();
         }
         self.monitors = fresh;
     }
@@ -549,7 +545,237 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     (x2 > x1 && y2 > y1).then_some([x1, y1, x2 - x1, y2 - y1])
 }
 
+impl WinCapture {
+    fn infos(&self) -> Vec<MonitorInfo> {
+        self.monitors.iter().map(|m| m.info.clone()).collect()
+    }
+}
+
+/// Never repurpose an existing window on another display. Only a newly
+/// discovered matching window may be moved after an explicit launch.
+fn find_or_launch(target: &str, monitor: &MonitorInfo, launch: bool, user: u64) -> Result<(Identity, bool), String> {
+    let mut snap = DesktopSnapshot::default();
+    super::topology::refresh(&mut snap)?;
+    let url = is_safe_http_url(target);
+    let name = target.to_ascii_lowercase();
+    let aliases = window_match_aliases(&name);
+    let matches = |app: &str| {
+        if url {
+            is_browser(app)
+        } else {
+            app.eq_ignore_ascii_case(&name) || aliases.iter().any(|a| app.eq_ignore_ascii_case(a))
+        }
+    };
+    let mut candidates = snap
+        .windows
+        .iter()
+        .filter(|w| w.display_id == monitor.id && matches(&w.app));
+    if let Some(w) = candidates.next() {
+        if candidates.next().is_some() {
+            return Err("ambiguous window on display".into());
+        }
+        return Ok((Identity::read(&w.window_id).ok_or("stale window")?, false));
+    }
+    if !launch || user != super::monitor::user_input_count() {
+        return Err("launch refused".into());
+    }
+    let before: HashSet<_> = probe::fresh_raw_windows()?.into_iter().map(|w| w.hwnd).collect();
+    let dir = crate::launch::windows_dir(std::env::var_os("SystemRoot"));
+    let (program, mut args, shown) = if url {
+        ["brave", "chrome", "edge"]
+            .iter()
+            .find_map(|app| resolve_launch_program(app, &dir))
+    } else {
+        resolve_launch_program(target, &dir)
+    }
+    .ok_or("no supported launch program")?;
+    if url || is_browser(&shown) || shown == "Edge" {
+        args.extend(["--new-window".into(), "about:blank".into()]);
+    }
+    Command::new(program).args(args).spawn().map_err(|e| e.to_string())?;
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until && user == super::monitor::user_input_count() {
+        std::thread::sleep(Duration::from_millis(60));
+        super::topology::refresh(&mut snap)?;
+        if let Some(w) = snap
+            .windows
+            .iter()
+            .filter(|w| matches(&w.app))
+            .filter_map(|w| Identity::read(&w.window_id))
+            .find(|w| !before.contains(&w.raw))
+        {
+            return Ok((w, true));
+        }
+    }
+    Err("new window could not be verified".into())
+}
+
 impl Capture for WinCapture {
+    fn invalidate_streams(&mut self) {
+        WinCapture::invalidate_streams(self);
+    }
+
+    fn layout_epoch(&self) -> u64 {
+        self.layout_epoch
+    }
+
+    fn desktop_targets(&mut self, include_tabs: bool) -> Result<Value, String> {
+        if self.target.is_some() {
+            return Err("private capture".into());
+        }
+        self.refresh_layout();
+        self.targets.inventory(&self.infos(), self.layout_epoch, include_tabs)
+    }
+
+    fn destination(&mut self, dest: &Destination) -> Result<Value, String> {
+        if self.target.is_some() {
+            return Err("private capture".into());
+        }
+        if dest.revision.is_some_and(|r| r != self.targets.revision) {
+            return Err("stale revision".into());
+        }
+        let ms = self.infos();
+        if super::topology::layout() != ms {
+            return Err("stale layout_epoch".into());
+        }
+        let requested = dest
+            .display
+            .as_ref()
+            .map(|v| {
+                let key = match v {
+                    Value::String(s) => s.parse().map(DisplayKey::Id).unwrap_or(DisplayKey::Alias(s)),
+                    _ => DisplayKey::Id(
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or("invalid display")?,
+                    ),
+                };
+                resolve(&ms, key).ok_or("unknown or ambiguous display")
+            })
+            .transpose()?;
+        if dest.op == "switch_display" {
+            return Ok(json!({"display": requested.ok_or("missing display")?.id}));
+        }
+        if !matches!(dest.op.as_str(), "focus_window" | "open") {
+            return Err("invalid destination".into());
+        }
+        let opening = dest.op == "open";
+        let target = dest.target.as_deref().unwrap_or("").trim();
+        let url = is_safe_http_url(target).then_some(target);
+        let bench = std::env::var_os("FREEFALL_BENCH_WINDOWS");
+        let user = super::monitor::user_input_count();
+        if user == u64::MAX {
+            return Err("input monitor unavailable".into());
+        }
+        let (id, window, place) = if let Some(id) = &dest.window_id {
+            (
+                id.clone(),
+                self.targets.windows.get(id).cloned().ok_or("stale window_id")?,
+                false,
+            )
+        } else if opening && !target.is_empty() && dest.tab_id.is_none() {
+            let monitor = requested.ok_or("missing display")?;
+            let (w, place) = find_or_launch(target, monitor, bench.is_none(), user)?;
+            (self.targets.register(w.clone()), w, place)
+        } else {
+            return Err("missing window_id".into());
+        };
+        if let Some(spec) = bench.as_ref() {
+            let key = window.key();
+            if !spec.to_string_lossy().split(',').any(|entry| {
+                entry
+                    .split_once(':')
+                    .is_some_and(|(_, v)| Some(v) == key.strip_prefix("hwnd:"))
+            }) || (opening && (url.is_some() || dest.new_tab))
+            {
+                return Err("benchmark: outside disposable windows".into());
+            }
+        }
+        let tab = dest
+            .tab_id
+            .as_ref()
+            .map(|tid| {
+                self.targets
+                    .tabs
+                    .get(tid)
+                    .filter(|(w, _, _)| w == &id)
+                    .ok_or("stale tab_id")
+            })
+            .transpose()?;
+        let verify_user = || {
+            if super::monitor::user_input_count() == user && window.live() {
+                Ok(())
+            } else {
+                Err("stale window or physical takeover")
+            }
+        };
+        verify_user()?;
+        let h = probe::hwnd(window.raw);
+        if !place
+            && let (Some(m), Some(actual)) = (requested, window.display(&ms))
+            && m.id != actual
+        {
+            return Err("window moved to another display".into());
+        }
+        focus_hwnd(h);
+        let until = Instant::now() + Duration::from_millis(800);
+        while !window.front() {
+            verify_user()?;
+            if Instant::now() >= until {
+                return Err("window did not take focus".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        verify_user()?;
+        if place {
+            use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow};
+            let [x, y, w, height] = requested.ok_or("missing display")?.work_area_px;
+            // SAFETY: only a newly launched and revalidated top-level window is placed.
+            unsafe {
+                let _ = ShowWindow(h, SW_RESTORE);
+                SetWindowPos(h, None, x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE).map_err(err("place window"))?;
+            }
+        }
+        let display = window.display(&ms).ok_or("window is off screen")?;
+        if requested.is_some_and(|m| m.id != display) {
+            return Err("wrong display".into());
+        }
+        if let Some((_, index, title)) = tab {
+            let read = || -> Result<bool, String> {
+                let tabs = super::browser_tabs::list_tabs(&window.key())?;
+                tabs.get(*index)
+                    .filter(|t| t.title == *title)
+                    .map(|t| t.selected)
+                    .ok_or("stale tab".into())
+            };
+            if !read()? {
+                let hint: String = title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+                super::browser_tabs::select_unique(&[window.raw], &hint, |_| verify_user().is_ok() && window.front())?;
+            }
+            if !read()? {
+                return Err("tab selection unverified".into());
+            }
+        }
+        let navigate = opening && (url.is_some() || dest.new_tab);
+        if navigate {
+            let (_, app) = probe::inventory_identity(&probe::raw_window(h)).ok_or("unknown app")?;
+            if !is_browser(&app) {
+                return Err("not a browser".into());
+            }
+            verify_user()?;
+            super::input::navigate(&window, url, dest.new_tab || (dest.window_id.is_none() && !place))?;
+        }
+        verify_user()?;
+        if !window.front() || window.display(&ms) != Some(display) || super::topology::layout() != ms {
+            return Err("destination changed".into());
+        }
+        let mut result = json!({"display":display,"window_id":id,"hwnd":window.raw as u64});
+        if !navigate && let Some(tid) = &dest.tab_id {
+            result["tab_id"] = json!(tid);
+        }
+        Ok(result)
+    }
+
     fn refresh(&mut self) {
         self.mask_check.set(None);
         self.refresh_layout();
@@ -579,7 +805,7 @@ impl Capture for WinCapture {
         if let Some(index) = self
             .monitors
             .iter()
-            .position(|m| m.device.eq_ignore_ascii_case(&wanted))
+            .position(|m| m.info.device_key.eq_ignore_ascii_case(&wanted))
         {
             return Some(index as u32 + 1);
         }
@@ -623,12 +849,7 @@ impl Capture for WinCapture {
             }
             let title = probe::title(w.hwnd);
             let exe = probe::image_path(w.pid)
-                .map(|p| {
-                    p.rsplit(['\\', '/'])
-                        .next()
-                        .unwrap_or(&p)
-                        .to_ascii_lowercase()
-                })
+                .map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).to_ascii_lowercase())
                 .unwrap_or_default();
             let title_low = title.to_ascii_lowercase();
             let matched = title_low.contains(&needle) || exe.contains(&needle);
@@ -686,10 +907,7 @@ impl Capture for WinCapture {
                 (rect.bottom - rect.top) as f64,
             ];
             let disp_rect = winlist::display_for_window(r, &display_rects)?;
-            display_rects
-                .iter()
-                .position(|d| *d == disp_rect)
-                .map(|i| i as u32 + 1)
+            display_rects.iter().position(|d| *d == disp_rect).map(|i| i as u32 + 1)
         };
 
         if let Some((hwnd, _)) = probe::bench_window(trimmed)? {
@@ -698,9 +916,10 @@ impl Capture for WinCapture {
             }
             // SAFETY: read-only query. Never override an unrelated foreground.
             let front = unsafe { GetForegroundWindow() };
-            if !["Brave", "Notepad"].iter().any(|app| {
-                probe::bench_window(app).is_ok_and(|w| w.is_some_and(|(h, _)| front == h))
-            }) {
+            if !["Brave", "Notepad"]
+                .iter()
+                .any(|app| probe::bench_window(app).is_ok_and(|w| w.is_some_and(|(h, _)| front == h)))
+            {
                 return Err("benchmark: lost foreground".into());
             }
             focus_hwnd(hwnd);
@@ -1016,7 +1235,9 @@ fn capture_single_window_preview(d3d: &D3d, hwnd: isize, wait: Duration) -> Resu
 /// scope, `WDA_EXCLUDEFROMCAPTURE`, and password-manager/unreadable masking.
 /// Never captures the full desktop, never moves the pointer, never takes focus,
 /// and never writes pixels to disk or logs.
-pub(crate) fn capture_window_previews(args: &crate::preview::PreviewArgs) -> Result<crate::preview::PreviewReport, String> {
+pub(crate) fn capture_window_previews(
+    args: &crate::preview::PreviewArgs,
+) -> Result<crate::preview::PreviewReport, String> {
     let mut session = 0u32;
     // SAFETY: plain out-parameter call on this process's own id.
     let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
@@ -1037,7 +1258,7 @@ pub(crate) fn capture_window_previews(args: &crate::preview::PreviewArgs) -> Res
             let wanted = format!(r"\\.\DISPLAY{number}");
             let m = all_monitors
                 .iter()
-                .find(|m| m.device.eq_ignore_ascii_case(&wanted))
+                .find(|m| m.info.device_key.eq_ignore_ascii_case(&wanted))
                 .or_else(|| all_monitors.get(number.checked_sub(1)? as usize))
                 .ok_or_else(|| format!("display {number} not found"))?;
             vec![[
@@ -1214,12 +1435,7 @@ fn find_matching_window(query: &str, current_pid: u32) -> Option<(isize, String)
             continue;
         }
         let exe = probe::image_path(w.pid)
-            .map(|p| {
-                p.rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&p)
-                    .to_ascii_lowercase()
-            })
+            .map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).to_ascii_lowercase())
             .unwrap_or_default();
         let Some(score) = score_window_match(&needle, &aliases, &title, &exe, w.iconic) else {
             continue;

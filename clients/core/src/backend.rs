@@ -28,6 +28,20 @@ pub struct OpenOutcome {
 }
 
 pub trait Capture {
+    fn layout_epoch(&self) -> u64 {
+        0
+    }
+
+    fn desktop_targets(&mut self, _include_tabs: bool) -> Result<serde_json::Value, String> {
+        Err("desktop inventory unavailable".into())
+    }
+
+    fn destination(&mut self, _dest: &crate::protocol::Destination) -> Result<serde_json::Value, String> {
+        Err("destination unavailable".into())
+    }
+
+    fn invalidate_streams(&mut self) {}
+
     /// Re-read the display layout before bounds are used for a frame
     /// (#748). Default: no-op for backends that already read live
     /// coordinates (X11) or cannot change (portal snapshots). The session
@@ -102,6 +116,10 @@ pub enum TypedCheck {
 }
 
 pub trait Input {
+    fn benchmark_target(&mut self, _mode: Mode) -> Option<(u64, u32)> {
+        None
+    }
+
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// The read-back of the text the last `post` typed: `None` when it typed

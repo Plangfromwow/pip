@@ -29,6 +29,8 @@ pub mod keys;
 pub mod launch;
 pub mod layout;
 pub mod preview;
+pub mod topology;
+mod monitor_check;
 pub mod uia;
 pub mod winlist;
 
@@ -65,6 +67,9 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--check-monitors") {
+        return monitor_check::run(&raw_args);
+    }
     match preview::parse_preview_args(&raw_args) {
         Ok(Some(preview_args)) => return run_preview(&preview_args),
         Ok(None) => {}
