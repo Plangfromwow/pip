@@ -866,6 +866,8 @@ public struct NamedRoutine: Codable, Equatable, Sendable {
 
 public struct TaskUpdated: Codable, Equatable, Sendable {
     public var routine: RoutinePlan? = nil
+    /// Present only for clients that requested the pip.workflow capability.
+    public var verified_input_id: String? = nil
     public var task_id: String
     public var state: String
     public var title: String
@@ -901,6 +903,7 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
             notes = nil
         }
         origin = try? c.decode(String.self, forKey: .origin)
+        verified_input_id = try? c.decode(String.self, forKey: .verified_input_id)
         routine = try? c.decode(RoutinePlan.self, forKey: .routine)
     }
 }

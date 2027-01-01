@@ -3,6 +3,7 @@
 //! a Name field, a Password field holding a known secret, and a button.
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
 //! the button, and exits by itself after two minutes.
+//! With --pages a bar moves down twice, then stays put at the last page.
 
 #[cfg(not(windows))]
 fn main() {
@@ -27,15 +28,18 @@ mod app {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
-        GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, MoveWindow,
+        PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWNOACTIVATE, SetTimer, ShowWindow, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_MOUSEWHEEL, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
+        WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
     pub const NAME_ID: i32 = 1;
     pub const PASSWORD_ID: i32 = 2;
     pub const BUTTON_ID: i32 = 3;
+    const BAR_ID: i32 = 4;
+    const SS_BLACKRECT: u32 = 4;
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
@@ -54,6 +58,21 @@ mod app {
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
+            WM_MOUSEWHEEL => {
+                thread_local! { static PAGE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
+                // SAFETY: only the disposable fixture's own child can move.
+                unsafe {
+                    if let Ok(bar) = GetDlgItem(Some(hwnd), BAR_ID) {
+                        let down = ((wparam.0 >> 16) as i16) < 0;
+                        let page = (PAGE.get() + if down { 1 } else { -1 }).clamp(0, 2);
+                        PAGE.set(page);
+                        let _ = MoveWindow(bar, 12, 146 + 16 * page, 410, 14, true);
+                        println!("page={page}");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+                LRESULT(0)
+            }
             WM_COMMAND
                 if (wparam.0 & 0xFFFF) as i32 == BUTTON_ID && ((wparam.0 >> 16) & 0xFFFF) as u32 == BN_CLICKED =>
             {
@@ -120,11 +139,18 @@ mod app {
                 ..Default::default()
             };
             RegisterClassW(&wc);
+            // Background wheel input requires an unobstructed hit test.
+            let pages = std::env::args().any(|arg| arg == "--pages");
+            let style = if pages {
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE
+            } else {
+                WINDOW_EX_STYLE(0)
+            };
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                style,
                 class,
                 w!("Freefall Fixture"),
-                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                WS_POPUP | WS_BORDER,
                 120,
                 120,
                 440,
@@ -161,7 +187,13 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if pages {
+                child(hwnd, w!("STATIC"), w!(""), SS_BLACKRECT, BAR_ID, [12, 146, 410, 14])?;
+            }
+            // Other E2Es use the fixture as a foreground window. Private-mode
+            // checks can show it without activating it, even on first creation.
+            let background = pages || std::env::args().any(|arg| arg == "--background");
+            let _ = ShowWindow(hwnd, if background { SW_SHOWNOACTIVATE } else { SW_SHOW });
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();

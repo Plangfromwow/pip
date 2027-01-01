@@ -176,3 +176,62 @@ def test_profile_voice_and_explicit_app_reach_cli(tmp_path, monkeypatch):
     assert tts.call_args.kwargs["backend"] == "edge"
     assert tts.call_args.kwargs["voice_id"] == "custom"
     assert stream.call_args.args[1].app == "firefox"
+
+
+def test_profile_memory_wake_stays_local_then_defers_warmup_until_desktop(tmp_path):
+    from pip_memory import MemorySettings
+
+    profile = PipProfile(name="nova", memory=MemorySettings(True, tmp_path / "notes.json"))
+    speaker = Mock()
+    bridge = voice.VoiceToBrain(
+        client_exe=tmp_path / "fake",
+        voice=speaker,
+        profile=profile,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        emit_overlay=True,
+    )
+    with (
+        patch.object(bridge, "_ensure_worker") as worker,
+        patch.object(bridge, "_handle_report") as report,
+        patch.object(bridge, "_handle_handoff", return_value=False) as handoff,
+    ):
+        hear(bridge, "remember code name is wrong")
+        assert not profile.memory.path.exists()
+        hear(bridge, "Hey Nova, remember code name is orchid-canary")
+        bridge.handle_line("STATE awake")
+        hear(bridge, "recall code name")
+        assert "BUBBLE orchid-canary" in bridge.out.getvalue()
+        hear(bridge, "send to T3: remember code name is orchid-canary")
+        hear(bridge, "report that: recall code name")
+        bridge._handle_client_control("OVERLAY_CONFIRM q 30 send")
+        hear(bridge, "remember code name is violet-canary")
+        assert bridge._confirm.has_pending
+        assert "violet-canary" not in profile.memory.path.read_text(encoding="utf-8")
+        assert "canary" not in repr(bridge._events.snapshot()) + bridge.err.getvalue()
+        assert not bridge.session_commands and bridge._cmd_queue.empty()
+        for fn in (speaker.speak, worker, report, handoff):
+            fn.assert_not_called()
+        bridge._handle_client_control("OVERLAY_CONFIRM_CLEAR q")
+        hear(bridge, "click refresh")
+        assert bridge._cmd_queue.get_nowait().text is None
+        assert bridge._cmd_queue.get_nowait().text == "click refresh"
+        bridge.finish()
+
+
+def test_disabled_memory_and_wrong_app_workflows_cannot_fall_back(tmp_path):
+    path = tmp_path / "local.toml"
+    path.write_text('[workflows.chrome]\n"page review"=["scroll down","scroll up"]', encoding="utf-8")
+    profile = load_profile(path)
+    bridge = make_bridge(tmp_path, profile=profile, app="code")
+    hear(bridge, "Hey Pip, remember color is orange")
+    assert "memory is disabled" in bridge.out.getvalue()
+    hear(bridge, "run workflow page review")
+    assert "No workflow" in bridge.out.getvalue()
+    assert bridge.session_commands == 0
+    bridge.finish()
+    bridge = make_bridge(tmp_path, profile=profile)
+    hear(bridge, "Hey Pip, run workflow page review")
+    assert "persistent app binding" in bridge.out.getvalue()
+    assert bridge.session_commands == 0
+    bridge.finish()

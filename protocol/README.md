@@ -67,6 +67,19 @@ on one side and not here fails the tests.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
+## Verifying Pip workflow steps
+
+The Windows persistent client opts in with the `pip.workflow` capability.
+On a positively checked user task, the final `task.updated` event can
+include `verified_input_id`, the ID of the original `input.text.append`
+envelope. A question, a replay or an acknowledgement of delivery alone
+cannot supply that evidence. An old brain can omit this field safely.
+
+The client checks the session, task, input ID and actual action results
+before emitting a private verification marker on its pipe. The voice
+bridge needs this marker immediately before `TASK_OK` to advance.
+Each step has to pass independently. Keep marker values out of logs.
+
 ## Saved routines
 
 A client that owns local routines advertises `routines` in `session.create`.

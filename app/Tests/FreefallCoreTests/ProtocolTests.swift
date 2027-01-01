@@ -51,6 +51,13 @@ import Testing
         let t = try env.payload(TaskUpdated.self)
         #expect(t.task_id == "3")
         #expect(t.notes == ["one"])
+        #expect(t.verified_input_id == nil)
+    }
+
+    @Test func taskUpdatedDecodesWorkflowEvidence() throws {
+        let env = try Envelope.decode(#"{"type":"task.updated","id":"e","ts":1,"data":{"task_id":3,"state":"done","title":"Scroll","origin":"user","verified_input_id":"evt_0000000000000002"}}"#)
+        let t = try env.payload(TaskUpdated.self)
+        #expect(t.verified_input_id == "evt_0000000000000002")
     }
 
     @Test func nackAndResultsEncode() throws {

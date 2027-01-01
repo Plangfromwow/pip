@@ -108,7 +108,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_args(&[])
+}
+
+fn fixture_with_args(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_freefall-fixture"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -191,7 +196,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
     let (_brain, url) = brain(&script);
     win::init().unwrap();
-    let fx = fixture();
+    let fx = fixture_with_args(&["--background"]);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let target = loop {

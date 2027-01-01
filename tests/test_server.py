@@ -1178,3 +1178,32 @@ def test_only_the_text_box_marks_its_task_typed(source, typed, monkeypatch):
             await s.stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "status, probability, commands, expected",
+    [
+        ("done", 0.9, 1, True),
+        ("done", None, 1, False),
+        ("done", 0.1, 1, False),
+        ("done", 0.9, 0, False),
+        ("asked", 0.9, 1, False),
+    ],
+)
+def test_workflow_evidence_requires_an_accepted_planner_verdict(monkeypatch, status, probability, commands, expected):
+    from freefall.brain import Brain, RunResult
+
+    async def checked_run(self, task):
+        return RunResult(status, summary="Done", verified_p=probability, commands=commands)
+
+    monkeypatch.setattr(Brain, "run", checked_run)
+
+    async def run():
+        async with client("background", target_app="Fixture", capabilities=["pip.workflow"]) as (ws, s):
+            request_id = "evt_000000000000001c"
+            await ws.send(json.dumps(dict(type="input.text.append", id=request_id, data={"text": "organize my notes"})))
+            update = await until(ws, "task.updated", state="done")
+            assert update.get("verified_input_id") == (request_id if expected else None)
+            assert "verified_input_id" not in s.describe(s.tasks.get(update["task_id"]))
+
+    asyncio.run(run())

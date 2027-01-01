@@ -27,7 +27,7 @@ use crate::draw::DrawSink;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
+use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode, TaskUpdated};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -421,6 +421,11 @@ pub fn run_with_output_with_draw(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && !a.stdin && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
+    if a.stdin
+        && let Ok(token) = std::env::var("PIP_VERIFY_TOKEN")
+    {
+        c.enable_workflow(token);
+    }
     if let Some(sink) = draw_sink {
         c.set_draw_sink(sink);
     }
@@ -680,7 +685,9 @@ fn flush_overlay_events<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut
 
 /// Persistent `--stdin` session loop: keeps WebSocket, capture, UIA and hooks
 /// warm across commands, printing `READY` once connected and `TASK_OK` /
-/// `TASK_ERR <msg>` after each command finishes.
+/// `TASK_ERR <msg>` after each command finishes. TASK_OK only ends the
+/// response. With PIP_VERIFY_TOKEN, an exact TASK_VERIFIED <token> line
+/// immediately before it identifies a verified workflow step.
 fn run_stdin_loop<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
@@ -718,6 +725,16 @@ fn run_stdin_loop_with_rx<T: Transport>(
     output: &mut impl FnMut(String),
 ) -> Result<(), String> {
     c.set_interactive_confirm(!c.cfg.auto_approve);
+    // Assistant speech, error text and command IDs must stay inside their
+    // own records, even if they include a forged marker or terminator.
+    let workflow = c.workflow_enabled();
+    let output = &mut |line: String| {
+        output(if workflow {
+            line.replace(['\r', '\n'], " ")
+        } else {
+            line
+        });
+    };
     output("READY".into());
     let mut seen_tasks: HashSet<String> = HashSet::new();
     let mut queued_cmds: VecDeque<String> = VecDeque::new();
@@ -814,7 +831,12 @@ fn run_stdin_loop_with_rx<T: Transport>(
                     output(line);
                 }
                 match outcome {
-                    Ok(()) => output("TASK_OK".into()),
+                    Ok(task) => {
+                        if let Some(marker) = task.as_ref().and_then(|t| c.workflow_marker(t)) {
+                            output(marker);
+                        }
+                        output("TASK_OK".into());
+                    }
                     Err(e) => output(format!("TASK_ERR {e}")),
                 }
                 if c.stopped() || quit_requested {
@@ -873,6 +895,7 @@ fn wait_for_task_watching_with_repaint<T: Transport>(
     seen_tasks: &mut HashSet<String>,
 ) -> Result<(), String> {
     wait_for_task_with_control::<T, fn(String)>(c, budget, elapsed, window_changed, repaint, seen_tasks, None)
+        .map(|_| ())
 }
 
 fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
@@ -883,7 +906,7 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
     repaint: Duration,
     seen_tasks: &mut HashSet<String>,
     mut control: Option<ControlCtx<'_, F>>,
-) -> Result<(), String> {
+) -> Result<Option<TaskUpdated>, String> {
     const PERIOD: Duration = Duration::from_secs(1);
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
@@ -940,7 +963,7 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
         }
         c.poll_user()?;
         if c.stopped() {
-            return Ok(());
+            return Ok(None);
         }
         // Coalesce a burst after its latest action. Let the regular check wait
         // at most one repaint, and never capture two frames back to back.
@@ -956,7 +979,7 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
             flush_overlay_events(c, ctx.output);
         }
         if c.stopped() {
-            return Ok(()); // Esc twice while a batch ran
+            return Ok(None); // Esc twice while a batch ran
         }
         match event {
             Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t, seen_tasks) => match t.state.as_str() {
@@ -964,7 +987,7 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
                     if let Some(k) = own.key() {
                         seen_tasks.insert(k);
                     }
-                    return Ok(());
+                    return Ok(Some(t));
                 }
                 "stopped" => {
                     if let Some(k) = own.key() {
@@ -1004,7 +1027,7 @@ fn wait_for_task_with_control<T: Transport, F: FnMut(String)>(
         if now >= due(response) {
             c.poll_user()?;
             if c.stopped() {
-                return Ok(());
+                return Ok(None);
             }
             c.capture_once()?;
             // A regular capture may have preceded the last action's repaint.
@@ -1030,6 +1053,9 @@ fn wait_for_task<T: Transport>(
 ) -> Result<(), String> {
     wait_for_task_watching(c, budget, elapsed, &mut || false)
 }
+
+#[cfg(test)]
+mod workflow_tests;
 
 #[cfg(test)]
 mod tests {

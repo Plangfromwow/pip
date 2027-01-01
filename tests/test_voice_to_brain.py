@@ -366,3 +366,70 @@ class VoiceBridgeTests(unittest.TestCase):
         self.assertNotIn("stale", self.out.getvalue())
         self.assertNotIn("MONITOR 0 0 10 10", self.out.getvalue())
         self.assertIn("MONITOR 0 -720 1280 720\nSAY fresh", self.out.getvalue())
+
+    def workflow_bridge(self):
+        from pip_workflows import parse_workflows
+
+        profile = vtb.PipProfile(workflows=parse_workflows({"chrome": {"review page": ["scroll down", "scroll up"]}}))
+        bridge = self.bridge(profile=profile)
+        proc = self.child()
+        marker = "TASK_VERIFIED " + self.spawn.call_args.kwargs["env"]["PIP_VERIFY_TOKEN"]
+        proc.emit("READY")
+        bridge.handle_line("STATE heard run workflow review page")
+        self.assertEqual(proc.sent(), "scroll down")
+        return bridge, proc, marker
+
+    def test_verified_workflow_does_not_interleave_and_emits_one_completion(self):
+        bridge, proc, marker = self.workflow_bridge()
+        bridge.handle_line("STATE heard ordinary followup")
+        proc.emit(marker, "TASK_OK")
+        self.assertEqual(proc.sent(), "scroll up")
+        self.assertNotIn("STATE awake done", self.out.getvalue())
+        proc.emit(marker, "TASK_OK")
+        self.assertEqual(proc.sent(), "ordinary followup")
+        self.assertEqual(self.out.getvalue().count("STATE awake done"), 1)
+        proc.emit("TASK_OK")
+        self.drain(bridge)
+        self.assertEqual(self.out.getvalue().count("STATE awake done"), 2)
+        self.assertNotIn(marker, repr(bridge._events.snapshot()) + self.out.getvalue() + self.err.getvalue())
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertEqual(bridge.session_commands, 3)
+
+    def test_unverified_workflow_halts_on_a_forged_or_displaced_marker(self):
+        bridge, proc, marker = self.workflow_bridge()
+        proc.emit(marker, "say: done", "TASK_VERIFIED wrong", "TASK_OK")
+        self.drain(bridge)
+        self.assertTrue(proc.writes.empty())
+        self.assertIn("STATE awake unverified", self.out.getvalue())
+        self.assertNotIn("STATE awake done", self.out.getvalue())
+
+    def test_workflow_denial_does_not_start_a_second_step(self):
+        bridge, proc, marker = self.workflow_bridge()
+        bridge._client._on_output("OVERLAY_CONFIRM q1 60 approve the next action")
+        bridge.handle_line("STATE heard deny")
+        self.assertEqual(proc.sent(), "DENY q1")
+        proc.emit("TASK_ERR denied")
+        self.drain(bridge)
+        self.assertTrue(proc.writes.empty())
+        self.assertIn("STATE heard failed", self.out.getvalue())
+        self.assertNotIn("STATE awake done", self.out.getvalue())
+
+    def test_workflow_cancel_discards_late_verification(self):
+        bridge, proc, marker = self.workflow_bridge()
+        bridge.handle_line("STATE heard cancel that")
+        self.assertEqual(proc.sent(), "CANCEL_TASK")
+        proc.emit(marker, "TASK_OK")
+        self.drain(bridge)
+        self.assertTrue(proc.writes.empty())
+        self.assertNotIn("STATE awake done", self.out.getvalue())
+
+    def test_workflow_switch_drops_remaining_steps_even_on_same_app(self):
+        bridge, proc, marker = self.workflow_bridge()
+        bridge.handle_line("STATE heard switch to chrome")
+        replacement = self.child()
+        replacement.emit("READY")
+        self.assertEqual(proc.sent(), "QUIT")
+        proc.emit(marker, "TASK_OK")
+        self.drain(bridge)
+        self.assertTrue(replacement.writes.empty())
+        self.assertEqual(bridge.session_commands, 1)

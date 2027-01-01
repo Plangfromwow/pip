@@ -218,7 +218,7 @@ fn handle_voice_events(
                 } else if let Some(action) = overlay_action_for_command(&cmd) {
                     printer.human(&format!("  -> Command: {cmd:?} => SHOW {action}"));
                     printer.overlay(&format!("SHOW {action}"));
-                } else {
+                } else if !printer.overlay {
                     printer.human(&format!("  -> Command: {cmd:?} (no overlay action)"));
                 }
             }
@@ -399,7 +399,11 @@ fn run_live(emit_overlay: bool, use_dictation: bool) -> i32 {
             if text.is_empty() {
                 continue;
             }
-            printer.human(&format!("Heard: \"{text}\""));
+            // The bridge alone decides whether this is a private memory request.
+            // Do not duplicate raw transcripts in the launcher's stderr.
+            if !printer.overlay {
+                printer.human(&format!("Heard: \"{text}\""));
+            }
             printer.overlay(&format!("STATE heard {text}"));
 
             let events = controller.process_transcript(text);

@@ -22,6 +22,8 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & cargo test --quiet --offline --locked --manifest-path clients/Cargo.toml --target-dir clients/target-core -p freefall-client-core --test session_fake
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & cargo test --quiet --offline --locked --manifest-path clients/Cargo.toml --target-dir clients/target-core -p freefall-client-core --lib workflow
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & cargo test --quiet --offline --locked --manifest-path clients/Cargo.toml --target-dir clients/target-win -p freefall-windows --lib -- winlist:: background:: win::capture::
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

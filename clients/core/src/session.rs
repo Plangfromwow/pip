@@ -281,12 +281,21 @@ fn overlay_confirm_clear_line(confirm_id: &str) -> String {
     format!("OVERLAY_CONFIRM_CLEAR {}", sanitize_overlay_token(confirm_id))
 }
 
+/// Only the bridge and this client know the stdout token. The brain
+/// correlates its evidence with the ordinary input envelope ID instead.
+struct Workflow {
+    token: String,
+    input_id: Option<u64>,
+    acted: bool,
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
     b: Backends,
     started: Instant,
     ids: u64,
+    workflow: Option<Workflow>,
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
@@ -440,6 +449,7 @@ impl<T: Transport> Client<T> {
             b,
             started: Instant::now(),
             ids: 0,
+            workflow: None,
             session: None,
             seq: 0,
             frames: VecDeque::new(),
@@ -502,6 +512,9 @@ impl<T: Transport> Client<T> {
     }
 
     fn record_action(&mut self) {
+        if let Some(step) = &mut self.workflow {
+            step.acted = true;
+        }
         // A task can finish before its scheduled repaint. The next command
         // must not reuse the frame from before that input.
         self.reusable_frame = None;
@@ -547,6 +560,9 @@ impl<T: Transport> Client<T> {
             // Only clients with an overlay to draw on advertise `draw`; the
             // default (no sink: --fake, Linux) keeps the previous capabilities.
             capabilities.push("draw".to_string());
+        }
+        if self.workflow.is_some() {
+            capabilities.push("pip.workflow".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -622,7 +638,54 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
-        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))?;
+        if let Some(step) = &mut self.workflow {
+            step.input_id = Some(self.ids);
+            step.acted = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn enable_workflow(&mut self, token: String) {
+        if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.workflow = Some(Workflow {
+                token,
+                input_id: None,
+                acted: false,
+            });
+        }
+    }
+
+    pub(crate) fn workflow_enabled(&self) -> bool {
+        self.workflow.is_some()
+    }
+
+    fn invalidate_step(&mut self) {
+        if let Some(step) = &mut self.workflow {
+            step.input_id = None;
+        }
+    }
+
+    /// Called only for the request's own terminal update. Evidence from the
+    /// brain is necessary even after successful input or a local read-back.
+    pub(crate) fn workflow_marker(&self, task: &TaskUpdated) -> Option<String> {
+        let step = self.workflow.as_ref()?;
+        if task.state != "done"
+            || task.origin.as_deref() != Some("user")
+            || task.verified_input_id.as_deref()? != event_id(step.input_id?)
+            || !step.acted
+            || self.cfg.mode.posts_nothing()
+            || self.stopped
+            || self.pending_confirm.is_some()
+            || !self.queue.is_empty()
+            || self
+                .results
+                .iter()
+                .any(|r| !r.ok || r.observed.as_ref().is_some_and(|o| o["verified"] == false))
+        {
+            return None;
+        }
+        Some(format!("TASK_VERIFIED {}", step.token))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -788,7 +851,12 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
-        let event = BrainEvent::parse(&text)?;
+        let (session, event) = BrainEvent::parse_with_session(&text)?;
+        // Input IDs are unique only within a session. Neither an action
+        // nor its verdict may cross a session boundary.
+        if session.is_none() || session != self.session || matches!(event, BrainEvent::SessionCreated(_)) {
+            self.invalidate_step();
+        }
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -815,9 +883,11 @@ impl<T: Transport> Client<T> {
                     emit_overlay_line(&note);
                 }
             }
-            BrainEvent::Error(e) => self
-                .log
-                .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message))),
+            BrainEvent::Error(e) => {
+                self.invalidate_step();
+                self.log
+                    .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message)));
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
@@ -844,13 +914,7 @@ impl<T: Transport> Client<T> {
                         return Ok(());
                     }
                     self.log.push(format!("confirm false: {summary}"));
-                    self.send(
-                        ev::CONFIRM_REPLY,
-                        &ConfirmReply {
-                            confirm_id: r.confirm_id.clone(),
-                            approved: false,
-                        },
-                    )?;
+                    self.reply_confirm(r.confirm_id.clone(), false)?;
                     return Ok(());
                 }
                 let approved = policy_approve && !self.stopped;
@@ -859,13 +923,7 @@ impl<T: Transport> Client<T> {
                 } else {
                     self.log.push(format!("confirm {:?}: {}", approved, summary));
                 }
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                self.reply_confirm(r.confirm_id.clone(), approved)?;
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -1172,6 +1230,7 @@ impl<T: Transport> Client<T> {
         match res {
             Ok(names) => names,
             Err(e) => {
+                self.invalidate_step();
                 self.log.push(format!("release failed: {e}"));
                 Vec::new()
             }
@@ -1215,6 +1274,13 @@ impl<T: Transport> Client<T> {
         std::mem::take(&mut self.overlay_events)
     }
 
+    fn reply_confirm(&mut self, confirm_id: String, approved: bool) -> Result<(), String> {
+        if !approved {
+            self.invalidate_step();
+        }
+        self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id, approved })
+    }
+
     /// Resolve a pending interactive confirmation matching `confirm_id`.
     /// Returns `Ok(true)` if matched and sent, `Ok(false)` if stale or unknown.
     pub fn resolve_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
@@ -1230,13 +1296,7 @@ impl<T: Transport> Client<T> {
         self.log.push(format!("confirm {approved:?}: {}", pending.summary));
         self.overlay_events
             .push(overlay_confirm_clear_line(&pending.confirm_id));
-        self.send(
-            ev::CONFIRM_REPLY,
-            &ConfirmReply {
-                confirm_id: pending.confirm_id,
-                approved,
-            },
-        )?;
+        self.reply_confirm(pending.confirm_id, approved)?;
         Ok(true)
     }
 
@@ -1261,13 +1321,7 @@ impl<T: Transport> Client<T> {
         self.log.push(format!("confirm {reason}: {}", pending.summary));
         self.overlay_events
             .push(overlay_confirm_clear_line(&pending.confirm_id));
-        self.send(
-            ev::CONFIRM_REPLY,
-            &ConfirmReply {
-                confirm_id: pending.confirm_id,
-                approved: false,
-            },
-        )?;
+        self.reply_confirm(pending.confirm_id, false)?;
         Ok(true)
     }
 
@@ -1276,6 +1330,7 @@ impl<T: Transport> Client<T> {
     /// Clears any pending confirmation, releases held input, NACKs queued
     /// commands with `NackScope::UserInput`, and leaves `stopped()` as `false`.
     pub fn cancel_task(&mut self) -> Result<(), String> {
+        self.invalidate_step();
         self.clear_pending_confirm("cancelled")?;
         let released = self.release_input();
         self.wake = None;
@@ -1499,6 +1554,7 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        self.invalidate_step();
         let _ = self.clear_pending_confirm("interrupted")?;
         let released = self.release_input();
         self.wake = None;
@@ -1658,6 +1714,49 @@ mod tests {
         brain
             .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &body))
             .unwrap();
+    }
+
+    #[test]
+    fn workflow_read_back_and_escape_can_veto_a_brain_verdict() {
+        let (mut c, mut brain) = client(None);
+        c.cfg.mode = Mode::Drive;
+        c.cfg.drive_consent = true;
+        c.enable_workflow("a".repeat(32));
+        created(&mut brain);
+        c.start(Duration::from_secs(1)).unwrap();
+        assert!(c.capture_once().unwrap());
+        c.send_text("type hello").unwrap();
+        let mut task = TaskUpdated {
+            task_id: json!(1),
+            title: "test".into(),
+            origin: Some("user".into()),
+            state: "done".into(),
+            verified_input_id: Some(event_id(c.ids)),
+        };
+        let batch = json!({"cmds":[{"cmd_id":"c", "line":r#"type "hello""#, "frame_seq":1, "confirmed":true}]});
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 2, &batch))
+            .unwrap();
+        c.pump(Duration::ZERO).unwrap();
+        assert!(c.results[0].ok, "{:?}", c.results);
+        let read_back = |check| Some(typed_observed(json!({"via":"hid-events"}), Some(check)));
+        c.results[0].observed = read_back(TypedCheck::Unverified("read_failed"));
+        assert!(c.workflow_marker(&task).is_none());
+        c.results[0].observed = read_back(TypedCheck::Verified);
+        assert!(c.workflow_marker(&task).is_some());
+        let proof = task.verified_input_id.take();
+        assert!(c.workflow_marker(&task).is_none(), "read-back alone cannot verify a task");
+        task.verified_input_id = proof;
+        for t in [1.0, 1.1] {
+            c.on_user_event(UserEvent {
+                kind: safety::UserEventKind::KeyDown { escape: true },
+                tag: 0,
+                t,
+            })
+            .unwrap();
+        }
+        assert!(c.stopped());
+        assert!(c.workflow_marker(&task).is_none());
     }
 
     #[test]

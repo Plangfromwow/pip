@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -1311,7 +1312,18 @@ class Session:
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     # It may also have been spoken, so it is not marked typed.
-                    await self.start(d["text"], user=not replay, typed=not replay)
+                    # Carry the input identity with this job. A later request, a
+                    # replay, or a model-created task must never inherit it.
+                    input_id = event.get("id")
+                    if (
+                        not replay
+                        and "pip.workflow" in self.capabilities
+                        and isinstance(input_id, str)
+                        and re.fullmatch(r"evt_[0-9a-f]{16}", input_id)
+                    ):
+                        await self.start(d["text"], user=True, typed=True, input_id=input_id)
+                    else:
+                        await self.start(d["text"], user=not replay, typed=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1486,7 +1498,7 @@ class Session:
             d["outcome"] = None
         return d
 
-    async def publish_tasks(self, completed=None, candidate=None):
+    async def publish_tasks(self, completed=None, candidate=None, *, verified_input_id=None):
         if self.ws is None:
             return
         # One connection per session: send each task once, then only when its
@@ -1503,6 +1515,15 @@ class Session:
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
                 data = self.describe(t)
+                if (
+                    verified_input_id is not None
+                    and t.id == completed
+                    and data["state"] == "done"
+                    and data["origin"] == "user"
+                    and t.id not in self.asked
+                    and not self.stopping
+                ):
+                    data["verified_input_id"] = verified_input_id
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
@@ -1710,7 +1731,9 @@ class Session:
             raise DryRunOnly()
         return self.brain(provider, decider, planning=True, model=model)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, carry=None, typed=False):
+    async def start(
+        self, text, mode=None, provider=None, decider=None, key=None, user=False, carry=None, typed=False, *, input_id=None
+    ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not.
@@ -1776,7 +1799,7 @@ class Session:
                 if intent.kind == "type":
                     # "type hunter2": the task title holds the value; it is stored as its length.
                     remember_typed(intent.text)
-                return self.start_instant(text, intent, mode, decider, user=user)
+                return self.start_instant(text, intent, mode, decider, user=user, input_id=input_id)
         self.require_key(provider or self.cfg.provider)
         previous = self.mode
         self.mode = mode or self.mode
@@ -1799,7 +1822,7 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        self.job = asyncio.create_task(self.plan(b, t, routine, input_id=input_id))
         return self.describe(t)
 
     async def start_list(self, listed, mode=None, provider=None, decider=None, user=False, typed=False):
@@ -2089,10 +2112,11 @@ class Session:
         with suppress(Exception):  # a closed connection: the app reverts on its own
             await self.emit("drive.task", task_id=task_id, request_id=rid, active=False)
 
-    async def plan(self, b, t, routine=None, logged=False):
+    async def plan(self, b, t, routine=None, logged=False, *, input_id=None):
         """`logged`: task_start is already in the run log (an instant open
         that goes on as a planner task, run_instant)."""
         candidate = None
+        verified_input_id = None
         try:
             if not logged:
                 self._log_task_start(t.id)
@@ -2129,6 +2153,20 @@ class Session:
                     await self.end_drive_grant(b)
                 if result.status == "done":
                     await self.front_after_open_only(b, result)
+                    # A finished request can be an answer, a guide, or an
+                    # unchecked claim. Only a positive post-action verdict counts.
+                    if (
+                        input_id
+                        and result.status == "done"
+                        and result.commands > 0
+                        and not result.error
+                        and not b.cfg.dry_run
+                        and not b.cfg.guide
+                        and result.verified_p is not None
+                        and 0 < result.verified_p <= 1
+                        and result.verified_p >= b.cfg.done_threshold
+                    ):
+                        verified_input_id = input_id
             if self.list is not None and any(e[0] == t.id for e in self.list[1]):
                 self.ends[t.id] = result.status  # read by list_status
             if b.cfg.guide:
@@ -2178,7 +2216,7 @@ class Session:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
         self.current = None
-        await self.publish_tasks(t.id, candidate)
+        await self.publish_tasks(t.id, candidate, verified_input_id=verified_input_id)
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:
@@ -2527,7 +2565,7 @@ class Session:
             raise instant.TableChanged(intent.text)
         self._named_event("pressed", **seen)
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False):
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, input_id=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
@@ -2536,7 +2574,7 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        self.job = asyncio.create_task(self.run_instant(t, intent, decider, input_id=input_id))
         return self.describe(t)
 
     async def pointer_px(self, frame):
@@ -2552,13 +2590,14 @@ class Session:
             raise instant.InstantError("No window position yet. Please try again.")
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
-    async def run_instant(self, t, intent, decider=None):
+    async def run_instant(self, t, intent, decider=None, *, input_id=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         from ..open_sites import site_for
         from .dispatch import error_code
 
         b = None
+        verified_input_id = None
         status = "stopped"
         handoff = None  # the planner brain an instant open that found no app goes on with
         not_front = None  # why an opened app is not shown in front
@@ -2715,6 +2754,14 @@ class Session:
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
+                # Most instant shortcuts only acknowledge delivery. A scroll
+                # reached here after screen_moved(), and typing has a read-back.
+                if input_id and not b.cfg.dry_run and not b.cfg.guide and (
+                    intent.kind in ("scroll", "repeat")
+                    or (intent.kind == "type" and not unverified and b._verified_action)
+                    or (opens_app and site is None)
+                ):
+                    verified_input_id = input_id
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
@@ -2741,11 +2788,14 @@ class Session:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         if handoff is not None:
             # The same task goes on, planned (instant_fallback); plan() ends it.
-            await self.plan(handoff, t, logged=True)
+            await self.plan(handoff, t, logged=True, input_id=input_id)
             return
         self.tasks.done(t.id)
         self.current = None
-        await self.publish_tasks()
+        if verified_input_id:
+            await self.publish_tasks(t.id, verified_input_id=verified_input_id)
+        else:
+            await self.publish_tasks()
         await self.label("Listening")
 
     def _log_instant(self, kind, status, timings):

@@ -10,7 +10,9 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pip_memory import MemorySettings, parse_memory_settings
 from pip_voice import ALL_BACKENDS
+from pip_workflows import Workflow, parse_workflows
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,8 @@ class PipProfile:
     tts_backend: str | None = None
     tts_voice: str | None = None
     t3: T3Settings = field(default_factory=T3Settings)
+    memory: MemorySettings = field(default_factory=MemorySettings)
+    workflows: tuple[Workflow, ...] = ()
 
 
 def _table(data: object, section: str, allowed: set[str]) -> dict:
@@ -64,8 +68,13 @@ def load_profile(path: str | Path | None = None) -> PipProfile:
     path = path or os.environ.get("PIP_PROFILE")
     if not path:
         return PipProfile()
-    with Path(path).expanduser().open("rb") as stream:
-        data = _table(tomllib.load(stream), "profile", {"name", "app", "aliases", "tts_backend", "tts_voice", "t3"})
+    profile_path = Path(path).expanduser()
+    with profile_path.open("rb") as stream:
+        data = _table(
+            tomllib.load(stream),
+            "profile",
+            {"name", "app", "aliases", "tts_backend", "tts_voice", "t3", "memory", "workflows"},
+        )
     name = _string(data.get("name", "pip"), "assistant name", "[A-Za-z]{2,24}").lower()
     aliases = data.get("aliases", {})
     if not isinstance(aliases, dict):
@@ -97,12 +106,14 @@ def load_profile(path: str | Path | None = None) -> PipProfile:
     if not isinstance(send_reports, bool):
         raise ValueError("t3.send_reports must be a boolean")
     return PipProfile(
-        name,
-        _process(data.get("app", "chrome")),
-        targets,
-        backend,
-        voice,
-        T3Settings(project, model, effort, send_reports),
+        name=name,
+        app=_process(data.get("app", "chrome")),
+        aliases=targets,
+        tts_backend=backend,
+        tts_voice=voice,
+        t3=T3Settings(project, model, effort, send_reports),
+        memory=parse_memory_settings(data.get("memory", {}), profile_path),
+        workflows=parse_workflows(data.get("workflows", {}), aliases=targets),
     )
 
 
@@ -113,4 +124,14 @@ if __name__ == "__main__":
         profile = load_profile(parser.parse_args().path)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    print(json.dumps({"name": profile.name, "app": profile.app, "tts_backend": profile.tts_backend}))
+    print(
+        json.dumps(
+            {
+                "name": profile.name,
+                "app": profile.app,
+                "tts_backend": profile.tts_backend,
+                "workflows": len(profile.workflows),
+                "memory": profile.memory.enabled,
+            }
+        )
+    )

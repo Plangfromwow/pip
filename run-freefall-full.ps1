@@ -105,14 +105,14 @@ $env:PIP_TTS_BACKEND = $TtsBackend
 if ($TtsVoice) { $env:PIP_GEMINI_VOICE = $TtsVoice }
 $env:PYTHONPATH = Join-Path $RepoRoot "src"
 
-if ($Rebuild -or $assistantName -ne "pip" -or -not (Test-Path $VoiceExe)) {
+if ($Rebuild -or $prefs.memory -or $assistantName -ne "pip" -or -not (Test-Path $VoiceExe)) {
     Write-Host "Building freefall-windows-voice (release)..."
     $env:CARGO_TARGET_DIR = Join-Path $RepoRoot "clients\target-voice"
     cargo build --release --manifest-path (Join-Path $RepoRoot "clients\windows-voice\Cargo.toml")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-if ($Rebuild -or -not (Test-Path $ClientExe) -or -not (Test-Path $OverlayExe)) {
+if ($Rebuild -or $prefs.workflows -or -not (Test-Path $ClientExe) -or -not (Test-Path $OverlayExe)) {
     Write-Host "Building freefall-windows & freefall-overlay-live (release)..."
     $env:CARGO_TARGET_DIR = Join-Path $RepoRoot "clients\target-win"
     cargo build --release --manifest-path (Join-Path $RepoRoot "clients\Cargo.toml") -p freefall-windows --bin freefall-windows --bin freefall-overlay-live

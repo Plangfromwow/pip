@@ -993,3 +993,32 @@ def test_fixed_opens_post_one_gated_line_without_remote_models(monkeypatch):
 
     asyncio.run(run())
     assert specs == ["local", "local"] and net.calls == []
+
+
+def test_workflow_correlates_only_observed_scroll_to_its_input(monkeypatch):
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background") as (ws, s):
+            s.cfg.app_response_timeout_s = 0.4
+            for i, (command, color, enabled, proof) in enumerate(
+                [
+                    ("scroll down", "gray", False, False),
+                    ("scroll up", "white", True, True),
+                    ("type hello", None, True, False),
+                    ("scroll down", "white", True, False),
+                ]
+            ):
+                if enabled:
+                    s.capabilities.add("pip.workflow")
+                request_id = f"evt_{i:016x}"
+                await ws.send(json.dumps(dict(type="input.text.append", id=request_id, data={"text": command})))
+                action = (await until(ws, "computer.commands"))["cmds"][0]
+                await ack(ws, action)
+                if color:
+                    await page_moved(ws, s, color)
+                final = await until(ws, "task.updated", state="stopped" if i == 3 else "done")
+                assert final.get("verified_input_id") == (request_id if proof else None)
+                await asyncio.wait_for(s.job, 2)
+
+    asyncio.run(run())

@@ -10,6 +10,14 @@ tts_backend = "edge"
 "project notes" = "obsidian"
 "editor" = "code"
 
+[memory]
+# Only an explicit remember command writes a note. Values are local plaintext.
+enabled = false
+
+[workflows.chrome]
+# Say "run workflow next two pages" on a scrollable page.
+"next two pages" = ["scroll down", "scroll down"]
+
 [t3]
 # Use an existing absolute path inside your T3 project to enable dictated tasks.
 # project = 'D:\projects\example'

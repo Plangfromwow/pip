@@ -17,6 +17,7 @@ Use `python scripts/pip_eval.py --list` to find the case ID, severity, category 
 | Seeing and clicking | [Desktop](cases/desktop.json) | Pixel bounds, frame and accessibility table pairing, covered elements and purchase confirmation |
 | Voice and interruption | [Intent](cases/intent.json) | Real bridge and fake client pipe, control ownership, expiry and cancellation |
 | Personal routing | [Profiles](cases/profile.json) | Independent app selections and a confirmed T3 task at the subprocess boundary |
+| Personal memory and workflows | [Private commands](cases/personal.json) | Temporary note storage, diagnostic isolation and actual client writes with missing, partial or complete verification |
 | Bug reports | [Reporting](cases/report.json) | Bundle contents, stdin, CLI failure and queued work |
 | Existing platform guards | [Regression cases](cases/pip_regressions.json) | Check --list for probes. Windows HWND, drive and capture behavior still need native evidence. |
 
@@ -73,7 +74,7 @@ evals/pip/
     *.json                   # Arrays of failure-backed cases, discovered in filename order
   graders/
     checks.py                # Shared checks and explicit module registry
-    desktop.py, intent.py, profile.py, report.py  # Scoped checks and offline probes
+    desktop.py, intent.py, personal.py, profile.py, report.py  # Scoped checks and offline probes
 scripts/
   pip_eval.py                # Local CLI runner (replay, validate, probe, regrade)
 tests/

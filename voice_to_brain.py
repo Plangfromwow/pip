@@ -26,6 +26,7 @@ import argparse
 import os
 import queue
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -36,9 +37,11 @@ from typing import Callable, Iterable, TextIO
 
 import pip_confirm as pc
 import pip_report
+from pip_memory import MemoryStore, is_memory_command
 from pip_profile import PipProfile, load_profile
 from pip_voice import PipVoice
 from pip_win_actions import ACTIVE_WINDOW_SENTINEL, parse_switch_app, try_handle_local_command
+from pip_workflows import Workflow, lookup_workflow
 
 _REPO_ROOT = Path(__file__).resolve().parent
 _RELEASE_CLIENT_EXE = _REPO_ROOT / "clients" / "target-win" / "release" / "freefall-windows.exe"
@@ -291,6 +294,8 @@ class _Work:
     target: _Target
     text: str | None = None  # None prewarms the binding without sending a task.
     announce_on_ready: str | None = None
+    workflow: Workflow | None = None
+    step: int = 0
 
 
 @dataclass(frozen=True)
@@ -306,8 +311,11 @@ class _PersistentClient:
         self,
         cmd: list[str],
         on_output: Callable[[str], bool],
+        *,
+        workflows: bool = False,
     ) -> None:
         self.cmd = cmd
+        self._verify_token = secrets.token_hex(16) if workflows else None
         self._on_output = on_output
         self._proc: subprocess.Popen[str] | None = None
         self._lines: queue.Queue[str | _Control | None] = queue.Queue()
@@ -328,8 +336,13 @@ class _PersistentClient:
         with self._stdin_lock:
             if self._closed.is_set() or self._proc is not None:
                 return
+            env = os.environ.copy()
+            env.pop("PIP_VERIFY_TOKEN", None)
+            if self._verify_token:
+                env["PIP_VERIFY_TOKEN"] = self._verify_token
             self._proc = subprocess.Popen(
                 self.cmd,
+                env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -413,6 +426,7 @@ class _PersistentClient:
             return False, [], "client unavailable"
 
         output_lines: list[str] = []
+        verified = False
         deadline = time.monotonic() + timeout_s
         while True:
             left = deadline - time.monotonic()
@@ -441,7 +455,14 @@ class _PersistentClient:
                     return False, output_lines, "client control failed"
                 continue
             if line == "TASK_OK":
+                if work.workflow and not verified:
+                    return False, output_lines, "workflow step unverified"
                 return True, output_lines, ""
+            # Only the native client can correlate the terminal update with
+            # the current input and actual actions. Never retain the token.
+            verified = self._verify_token is not None and line == f"TASK_VERIFIED {self._verify_token}"
+            if line.startswith("TASK_VERIFIED"):
+                continue
             if line.startswith("TASK_ERR"):
                 detail = line[len("TASK_ERR") :].strip() or "task failed"
                 return False, output_lines, detail
@@ -500,6 +521,8 @@ class VoiceToBrain:
     ) -> None:
         self.client_exe = client_exe
         self.profile = profile or PipProfile()
+        self._memory = MemoryStore(self.profile.memory)
+        self._deferred_warm = False
         self.app = app or self.profile.app
         self.port = port
         self.show_tokens = show_tokens
@@ -578,6 +601,7 @@ class VoiceToBrain:
                 self._cmd_queue.task_done()
 
     def _select_target(self, announce_on_ready: str | None = None) -> None:
+        self._deferred_warm = False
         self._generation += 1
         self._target = _Target(self._generation, self.app, self.window, self.display)
         if self.persistent and not self.dry_run and self._client is None:
@@ -624,7 +648,9 @@ class VoiceToBrain:
     def _warm_client(self, work: _Work) -> None:
         # The worker owns process startup and READY. The input thread can
         # revoke the binding even while Popen or wait_ready is blocked.
-        client = _PersistentClient(self._client_command(work), self._output_handler(work))
+        client = _PersistentClient(
+            self._client_command(work), self._output_handler(work), workflows=bool(self.profile.workflows)
+        )
         with self._state:
             if not self._current(work):
                 return
@@ -691,6 +717,7 @@ class VoiceToBrain:
         # Exactly one worker serializes tasks. Revoke queued work by identity
         # before any shutdown I/O, even when the next target has the same name.
         self._target = None
+        self._deferred_warm = False
         self._handoff = None
         self._clear_confirmation()
         if self._one_shot is not None:
@@ -802,6 +829,11 @@ class VoiceToBrain:
 
             if kind_l == "heard":
                 addressed = _addressed_text(text, self.profile.name)
+                if is_memory_command(text) and not pc.is_mid_task_cancel(addressed):
+                    # Consume even malformed or disabled requests before
+                    # logging, report parsing, desktop input, or T3 routing.
+                    self._handle_memory(addressed)
+                    return
                 if _HANDOFF.fullmatch(clean_command_text(addressed) or ""):
                     self._events.record("heard", "[T3 handoff]", awake=self.awake)
                 else:
@@ -812,6 +844,33 @@ class VoiceToBrain:
         if line.startswith("ERROR"):
             self._events.record("error", line)
             self._warn(f"[voice] {line}")
+
+    def _private_reply(self, text: str) -> None:
+        """Display locally without TTS or inclusion in the diagnostic buffer."""
+        if self.emit_overlay:
+            self._emit(f"BUBBLE {text}", record=False)
+        else:
+            with self._io_lock:
+                print(text, file=self.out, flush=True)
+
+    def _handle_memory(self, text: str) -> None:
+        command = clean_command_text(text)
+        if not command:
+            return
+        if not self.awake:
+            if not _strip_wake_prefix_normalized(normalize_transcript(text)):
+                return
+            # A local-only wake does not need the desktop client or a frame.
+            self.awake = True
+            self._deferred_warm = True
+            self._emit("STATE awake")
+        self._handoff = None
+        if self._confirm.current() is not None:
+            self._private_reply("Resolve the pending desktop confirmation first.")
+            return
+        reply = self._memory.handle(command, dry_run=self.dry_run)
+        if reply is not None:
+            self._private_reply(reply)
 
     def _collect_tokens(self, text: str) -> None:
         for match in _TOKENS_RE.finditer(text):
@@ -923,11 +982,7 @@ class VoiceToBrain:
         else:
             self._handoff = (payload, time.monotonic() + 20)
             preview = f"T3 ({project.name}): {payload} — say confirm handoff within 20 seconds or cancel"
-            if self.emit_overlay:
-                self._emit(f"BUBBLE {preview}", record=False)
-            else:
-                with self._io_lock:
-                    print(preview, file=self.out, flush=True)
+            self._private_reply(preview)
             if self.voice is not None:
                 self.voice.play_earcon("confirm")
         return True
@@ -1045,12 +1100,24 @@ class VoiceToBrain:
             self._emit("STATE awake done" if local.succeeded else "STATE heard failed")
             return
 
+        workflow = lookup_workflow(command, self.app, self.profile.workflows)
+        if isinstance(workflow, str):
+            self._private_reply(workflow)
+            return
+        if workflow and not self.persistent:
+            self._private_reply("Workflows need a persistent app binding. Restart without OneShot.")
+            return
+        if self._deferred_warm:
+            self._select_target()
         if self._target is None:
             self._warn("[brain] No active binding. Select a target again or wake Pip to retry.")
             self._emit("STATE heard failed")
             return
 
-        work = _Work(self._target, command)
+        if workflow and self.dry_run:
+            self._private_reply(f"Dry run: {len(workflow.steps)} steps in {workflow.app}. Nothing sent.")
+            return
+        work = _Work(self._target, workflow.steps[0] if workflow else command, workflow=workflow)
         self.session_commands += 1
         self._emit_usage()
         if self.dry_run:
@@ -1062,6 +1129,12 @@ class VoiceToBrain:
         self._cmd_queue.put(work)
 
     def _execute_command(self, work: _Work) -> None:
+        # Keep a workflow in one queue slot. Every step has its own identity
+        # for approvals, while the exact same target must survive all steps.
+        while work is not None:
+            work = self._execute_step(work)
+
+    def _execute_step(self, work: _Work) -> _Work | None:
         with self._state:
             if not self._current(work):
                 return
@@ -1069,8 +1142,12 @@ class VoiceToBrain:
                 self._binding_failed(f"missing client exe: {self.client_exe}")
                 return
             if work.text is not None:
-                self._events.record("cmd_start", work.text, app=work.target.app)
-                self._say(f"[brain] -> {work.text!r} (--private {work.target.app})")
+                label = work.text
+                if work.workflow:
+                    label = f"workflow step {work.step + 1}/{len(work.workflow.steps)}"
+                    self._private_reply(label)
+                self._events.record("cmd_start", label, app=work.target.app)
+                self._say(f"[brain] -> {label!r} (--private {work.target.app})")
                 self._emit("STATE heard running:")
                 self._active = work
                 self._cmd_spoke = False
@@ -1121,6 +1198,20 @@ class VoiceToBrain:
                         if (overlay_line := _translate_overlay_event(line)) is not None:
                             self._handle_overlay_event(overlay_line)
             detail = error or (lines[-1].strip() if lines else "")
+            if work.workflow:
+                step = work.step + 1
+                self._events.record("workflow_step", "verified" if ok else "halted", step=step, verified=ok)
+                if not ok:
+                    unverified = error == "workflow step unverified" or _is_local_unverified(joined)
+                    why = "could not be verified" if unverified else "failed"
+                    self._private_reply(f"Workflow stopped. Step {step} {why}.")
+                    self._emit("STATE awake unverified" if unverified else "STATE heard failed")
+                    return
+                if step < len(work.workflow.steps):
+                    self.session_commands += 1
+                    self._emit_usage()
+                    return _Work(work.target, work.workflow.steps[step], workflow=work.workflow, step=step)
+                detail = f"verified all {step} workflow steps"
             if ok:
                 state = "STATE awake done"
             elif _is_local_unverified(joined):

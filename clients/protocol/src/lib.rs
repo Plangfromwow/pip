@@ -523,6 +523,10 @@ pub struct TaskUpdated {
     /// Missing from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// For pip.workflow clients, the input.text.append envelope ID whose
+    /// outcome the brain verified. A terminal state alone is not proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_input_id: Option<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -541,11 +545,15 @@ pub enum BrainEvent {
 
 impl BrainEvent {
     pub fn parse(text: &str) -> Result<BrainEvent, String> {
+        Self::parse_with_session(text).map(|(_, event)| event)
+    }
+
+    pub fn parse_with_session(text: &str) -> Result<(Option<String>, BrainEvent), String> {
         let env: Envelope = serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
         fn data<T: serde::de::DeserializeOwned>(env: &Envelope) -> Result<T, String> {
             serde_json::from_value(env.data.clone()).map_err(|e| format!("bad {} data: {e}", env.kind))
         }
-        Ok(match env.kind.as_str() {
+        let event = match env.kind.as_str() {
             ev::SESSION_CREATED => BrainEvent::SessionCreated(data(&env)?),
             ev::LABEL_UPDATED => BrainEvent::Label(data(&env)?),
             ev::COMMANDS => {
@@ -566,15 +574,20 @@ impl BrainEvent {
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
-        })
+        };
+        Ok((env.session, event))
     }
+}
+
+pub fn event_id(id: u64) -> String {
+    format!("evt_{id:016x}")
 }
 
 /// One client envelope as JSON text.
 pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl Serialize) -> String {
     let env = Envelope {
         kind: kind.to_string(),
-        id: Some(format!("evt_{id:016x}")),
+        id: Some(event_id(id)),
         session: session.map(str::to_string),
         ts,
         data: serde_json::to_value(data).expect("payload serializes"),

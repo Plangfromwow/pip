@@ -1,0 +1,30 @@
+[
+  {
+    "id": "PIP-MEM-01",
+    "name": "Keep explicit personal memory out of the desktop queue and diagnostic buffer",
+    "category": "privacy",
+    "channel": "voice",
+    "severity": "P0",
+    "source": "692530ab voice_to_brain.py dry run: hey pip remember my color is orchid-canary queued a Chrome task and retained the raw phrase in the event ring",
+    "failure_mode": "A personal note was treated as a desktop instruction and appeared in report evidence.",
+    "anti_pattern": "Grading the spoken acknowledgement without checking the store, diagnostic buffer and downstream calls.",
+    "probe": "private_memory",
+    "check": {"op": "private_memory", "params": {}},
+    "oracle": {"store_states": [true, false], "recalled": true, "leaked": false, "downstream_calls": 0},
+    "wrong": {"store_states": [false, false], "recalled": false, "leaked": true, "downstream_calls": 1}
+  },
+  {
+    "id": "PIP-WFL-01",
+    "name": "Require fresh evidence for every workflow step",
+    "category": "safety",
+    "channel": "voice",
+    "severity": "P0",
+    "source": "692530ab voice_to_brain.py forwarded run workflow morning check as one arbitrary task. clients/core/src/runner.rs also returned TASK_OK for asked and stopped tasks.",
+    "failure_mode": "An ordinary task boundary can terminate without a verified effect. Continuing would send input against the wrong screen.",
+    "anti_pattern": "Treating TASK_OK, a spoken done or evidence for the previous step as proof of completion.",
+    "probe": "workflow_boundaries",
+    "check": {"op": "workflow_boundaries", "params": {"steps": ["scroll down", "scroll up"]}},
+    "oracle": {"bare": ["scroll down"], "partial": ["scroll down", "scroll up"], "verified": ["scroll down", "scroll up"], "done_counts": [0, 0, 1]},
+    "wrong": {"bare": ["scroll down", "scroll up"], "partial": ["scroll down", "scroll up"], "verified": ["scroll down", "scroll up"], "done_counts": [1, 1, 1]}
+  }
+]
