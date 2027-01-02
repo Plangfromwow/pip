@@ -292,34 +292,85 @@ pub(super) fn bench_window(app: &str) -> Result<Option<(HWND, TargetBinding)>, S
     Ok(Some((h, target)))
 }
 
-pub(super) fn bench_foreground_window() -> Result<Option<(HWND, TargetBinding)>, String> {
+/// Pin the registered root for this command, even when a menu is in front.
+/// Cross-app commands may select another registered root between commands.
+pub(super) fn bench_foreground_window(receipt: Option<isize>) -> Result<Option<(isize, TargetBinding)>, String> {
     let Some(spec) = std::env::var_os("FREEFALL_BENCH_WINDOWS") else {
         return Ok(None);
     };
-    let spec = spec.to_string_lossy();
-    // SAFETY: read-only foreground query.
-    let front = unsafe { GetForegroundWindow() }.0 as isize;
-    let (hwnd, target) = bench_foreground_choice(&spec, front)
-        .ok_or("benchmark: foreground outside disposable windows")?;
-    let h = HWND(hwnd as *mut _);
-    if pid_of(h) != target.pid || start_time(target.pid) != Some(target.start_time) {
+    if std::env::var_os("FREEFALL_BENCH_SWITCH").is_some() {
+        return Err("benchmark: input outside disposable browser".into());
+    }
+    let cross_app = std::env::var_os("FREEFALL_BENCH_CROSS_APP").is_some();
+    let hint = std::env::var("PIP_WINDOW_HINT").ok();
+    // SAFETY: read-only query for direct callers without a receipt.
+    let front = receipt.unwrap_or_else(|| unsafe { GetForegroundWindow() }.0 as isize);
+    let (root, target) =
+        bench_foreground_choice(&spec.to_string_lossy(), front, cross_app, hint.as_deref(), &owner_hwnd)
+            .ok_or("benchmark: foreground outside disposable windows")?;
+    if !bench_contains(root, target, hwnd(front)) {
         return Err("benchmark: window identity changed".into());
     }
-    Ok(Some((h, target)))
+    Ok(Some((root, target)))
 }
 
-fn bench_foreground_choice(spec: &str, front: isize) -> Option<(isize, TargetBinding)> {
-    if front == 0 {
-        return None;
-    }
-    for entry in spec.split(',') {
-        let (_, identity) = entry.split_once(':')?;
-        let (raw, pid, start_time) = crate::preview::parse_hwnd_hint(&format!("hwnd:{identity}"))?;
-        if raw == front {
-            return Some((raw, TargetBinding { pid, start_time }));
+fn bench_foreground_choice(
+    spec: &str,
+    mut front: isize,
+    cross_app: bool,
+    hint: Option<&str>,
+    owner: &dyn Fn(isize) -> isize,
+) -> Option<(isize, TargetBinding)> {
+    // Stop at the nearest registered window. A sibling with the same PID
+    // cannot stand in for an explicitly selected browser window.
+    for _ in 0..32 {
+        if front == 0 {
+            return None;
         }
+        for entry in spec.split(',') {
+            let (_, identity) = entry.split_once(':')?;
+            let (raw, pid, start_time) = crate::preview::parse_hwnd_hint(&format!("hwnd:{identity}"))?;
+            if raw == front {
+                let selected = (raw, TargetBinding { pid, start_time });
+                if !cross_app && bench_choice(spec, "Brave", hint, front)? != selected {
+                    return None;
+                }
+                return Some(selected);
+            }
+        }
+        front = owner(front);
     }
     None
+}
+
+/// GA_ROOT follows child links only. A Chromium select popup has its own
+/// root, so follow GW_OWNER as well, checking the live process at each hop.
+pub(super) fn bench_contains(root: isize, target: TargetBinding, h: HWND) -> bool {
+    bench_member(
+        root,
+        target,
+        h.0 as isize,
+        root_of(h).0 as isize,
+        &|raw| pid_of(hwnd(raw)),
+        &start_time,
+        &owner_hwnd,
+    )
+}
+
+fn bench_member(
+    root: isize,
+    target: TargetBinding,
+    raw: isize,
+    top: isize,
+    pid: &dyn Fn(isize) -> u32,
+    birth: &dyn Fn(u32) -> Option<u64>,
+    owner: &dyn Fn(isize) -> isize,
+) -> bool {
+    raw != 0
+        && pid(raw) == target.pid
+        && pid(root) == target.pid
+        && birth(target.pid) == Some(target.start_time)
+        && winlist::belongs_to(top, root, &|w| if pid(w) == target.pid { owner(w) } else { 0 })
 }
 
 fn bench_choice(spec: &str, app: &str, hint: Option<&str>, front: isize) -> Option<(isize, TargetBinding)> {
@@ -353,10 +404,102 @@ fn multi_brave_bench_allowlist_entries() {
 #[test]
 fn bench_foreground_choice_matches_any_registered_disposable_hwnd_only() {
     let spec = "Brave:11:2:3,Notepad:44:5:6";
-    assert_eq!(bench_foreground_choice(spec, 11).unwrap().1.pid, 2);
-    assert_eq!(bench_foreground_choice(spec, 44).unwrap().1.pid, 5);
-    assert!(bench_foreground_choice(spec, 99).is_none());
-    assert!(bench_foreground_choice(spec, 0).is_none());
+    let choose = |front| bench_foreground_choice(spec, front, true, None, &|_| 0);
+    assert_eq!(choose(11).unwrap().1.pid, 2);
+    assert_eq!(choose(44).unwrap().1.pid, 5);
+    assert!(choose(99).is_none());
+    assert!(choose(0).is_none());
+    assert!(bench_foreground_choice(spec, 99, true, None, &|w| w).is_none());
+    assert!(bench_foreground_choice(spec, 44, false, None, &|_| 0).is_none());
+}
+
+#[test]
+fn bench_select_popup_requires_live_owner_chain_to_selected_browser() {
+    let spec = "Brave:11:2:3,Brave:22:2:3";
+    // Chrome_WidgetWin_1 popup 12, nested popup 13 and unrelated sibling 22.
+    let owner = |w| match w {
+        12 => 11,
+        13 => 12,
+        _ => 0,
+    };
+    let choose = |front| bench_foreground_choice(spec, front, false, Some("hwnd:11:2:3"), &owner);
+    let (root, target) = choose(12).unwrap();
+    assert_eq!(root, 11);
+    assert!(choose(22).is_none());
+    assert!(choose(33).is_none());
+    let member = |h, top, foreign, birth| {
+        bench_member(
+            root,
+            target,
+            h,
+            top,
+            &|w| if w == foreign { 7 } else { 2 },
+            &|_| birth,
+            &owner,
+        )
+    };
+    assert!(member(12, 12, 0, Some(3)));
+    assert!(member(14, 13, 0, Some(3)));
+    assert!(member(11, 11, 0, Some(3))); // Focus may stay on the browser.
+    for foreign in [11, 12, 13, 14] {
+        assert!(!member(14, 13, foreign, Some(3)));
+    }
+    assert!(!member(12, 12, 0, Some(4)));
+    assert!(!member(12, 12, 0, None));
+    assert!(!member(22, 22, 0, Some(3)));
+    assert!(!member(33, 33, 0, Some(3)));
+}
+
+#[test]
+fn cross_app_click_and_type_use_registered_editor_and_its_children() {
+    use crate::{keys, winlist::ThreadFocus};
+    use freefall_client_core::{lines::Button, plan::PlannedEvent};
+
+    let spec = "Brave:11:2:3,Notepad:44:5:6";
+    let owner = |w| if w == 46 { 44 } else { 0 };
+    let (root, target) = bench_foreground_choice(spec, 44, true, None, &owner).unwrap();
+    assert_eq!(
+        bench_foreground_choice(spec, 46, true, None, &owner),
+        Some((root, target))
+    );
+    let owns = |h| {
+        // TkChild 45 belongs to TkTopLevel 44. Window 47 is an unregistered
+        // sibling in the same process, and 46 is an owned popup.
+        let top = if h == 45 { 44 } else { h };
+        bench_member(
+            root,
+            target,
+            h,
+            top,
+            &|w| if w == 11 { 2 } else { 5 },
+            &|_| Some(6),
+            &owner,
+        )
+    };
+    let click = [
+        PlannedEvent::MouseMove { x: 513.0, y: 289.0 },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    let typing = [PlannedEvent::Unicode {
+        text: "NX-1024 - $90.78".into(),
+    }];
+    let cursor = (1500.0, 900.0);
+    let hit = |x, y| (x, y) == (513.0, 289.0) && owns(45);
+    assert!(keys::require_on_target(&click, cursor, &hit, owns(44)).is_ok());
+    assert!(keys::require_on_target(&typing, cursor, &hit, owns(44)).is_ok());
+    let focus = |h| ThreadFocus {
+        focus: (h, owns(h)),
+        caret: (45, owns(45)),
+        active: (44, owns(44)),
+    };
+    assert!(focus(45).checked().is_ok());
+    assert!(focus(46).checked().is_ok());
+    for other in [11, 47] {
+        assert!(focus(other).checked().is_err());
+        assert!(keys::require_on_target(&click, cursor, &|_, _| owns(other), true).is_err());
+        assert!(keys::require_on_target(&typing, cursor, &hit, owns(other)).is_err());
+    }
 }
 
 #[cfg(test)]

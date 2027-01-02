@@ -83,14 +83,24 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
 
-/// The window is the bound instance's (same pid, same start time, and matching
-/// the private HWND or one of its owned popups).
+/// Background input and UIA remain confined to the bound browser in benchmarks.
+/// Drive selects its own registered root once per command.
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
+    let Ok(bench) = probe::bench_window("Brave") else {
+        return false;
+    };
+    bench.is_none_or(|(_, registered)| registered == target)
+        && matches_target(h, target, bench.map(|(root, _)| root.0 as isize))
+}
+
+fn matches_target(h: HWND, target: TargetBinding, bench_root: Option<isize>) -> bool {
+    if let Some(root) = bench_root {
+        return probe::bench_contains(root, target, h) && probe::matches_bound_window(h);
+    }
     !h.0.is_null()
         && probe::pid_of(h) == target.pid
         && probe::start_time(target.pid) == Some(target.start_time)
         && probe::matches_bound_window(h)
-        && probe::bench_window("Brave").is_ok_and(|b| b.is_none_or(|(hwnd, _)| probe::root_of(h) == hwnd))
 }
 
 /// The bound instance owns the foreground window.
@@ -323,7 +333,7 @@ fn input_top(
     Ok(top)
 }
 
-fn thread_focus(top: HWND, target: TargetBinding) -> Result<winlist::ThreadFocus, String> {
+fn thread_focus(top: HWND, owns: &dyn Fn(HWND) -> bool) -> Result<winlist::ThreadFocus, String> {
     // SAFETY: plain queries. Thread zero would read the foreground thread,
     // which may be an unrelated app. An unreadable thread is not "no focus".
     unsafe {
@@ -335,7 +345,7 @@ fn thread_focus(top: HWND, target: TargetBinding) -> Result<winlist::ThreadFocus
         if id == 0 || GetGUIThreadInfo(id, &mut gui).is_err() {
             return Err("off_target_window".into());
         }
-        let tag = |h: HWND| (h.0 as isize, owned_by(h, target));
+        let tag = |h: HWND| (h.0 as isize, owns(h));
         Ok(winlist::ThreadFocus {
             focus: tag(gui.hwndFocus),
             caret: tag(gui.hwndCaret),
@@ -351,18 +361,18 @@ pub(super) fn focus_window(
     windows: &[(isize, freefall_client_core::privacy::WindowInfo)],
 ) -> Result<HWND, String> {
     let top = input_top(target, windows)?;
-    let gui = thread_focus(top, target)?;
+    let gui = thread_focus(top, &|h| owned_by(h, target))?;
     Ok(probe::hwnd(winlist::first_window(
         &[gui.focus.0, gui.caret.0, gui.active.0],
         top.0 as isize,
     )))
 }
 
-fn key_route(top: HWND, h: HWND, target: TargetBinding) -> Result<winlist::KeyRoute, String> {
+fn key_route(top: HWND, h: HWND, owns: &dyn Fn(HWND) -> bool) -> Result<winlist::KeyRoute, String> {
     let mut r = RECT::default();
     // SAFETY: read-only window queries, invalid handles fail the route.
-    if !owned_by(h, target)
-        || !owned_by(top, target)
+    if !owns(h)
+        || !owns(top)
         || unsafe {
             !IsWindowVisible(h).as_bool() || !IsWindowEnabled(h).as_bool() || GetWindowRect(h, &mut r).is_err()
         }
@@ -386,15 +396,15 @@ fn key_route(top: HWND, h: HWND, target: TargetBinding) -> Result<winlist::KeyRo
     }
     Ok(winlist::KeyRoute {
         top: top.0 as isize,
-        focus: thread_focus(top, target)?,
+        focus: thread_focus(top, owns)?,
         hwnd: h.0 as isize,
         rect: [r.left, r.top, r.right, r.bottom],
     })
 }
 
-fn validate_route(route: winlist::KeyRoute, target: TargetBinding) -> Result<HWND, String> {
+fn validate_route(route: winlist::KeyRoute, owns: &dyn Fn(HWND) -> bool) -> Result<HWND, String> {
     let h = probe::hwnd(route.hwnd);
-    route.check(key_route(probe::hwnd(route.top), h, target)?)?;
+    route.check(key_route(probe::hwnd(route.top), h, owns)?)?;
     Ok(h)
 }
 
@@ -411,7 +421,8 @@ fn key_target(
     last_clicked: Option<(TargetBinding, isize)>,
 ) -> Result<(winlist::KeyTarget, winlist::KeyRoute), String> {
     let top = input_top(target, &probe::fresh_windows())?;
-    let thread = thread_focus(top, target)?;
+    let owns = |h| owned_by(h, target);
+    let thread = thread_focus(top, &owns)?;
     // SAFETY: read-only checks on the last click and the chosen top window.
     unsafe {
         let last_click = match last_clicked.filter(|(b, _)| *b == target) {
@@ -453,7 +464,7 @@ fn key_target(
         {
             return Err(winlist::MAY_BE_PASSWORD.into());
         }
-        let route = key_route(top, h, target)?;
+        let route = key_route(top, h, &owns)?;
         if route.focus != thread {
             return Err("stale_target".into());
         }
@@ -675,7 +686,7 @@ impl WinInput {
         reject_ambiguous: bool,
     ) -> Result<HWND, String> {
         if let Some(route) = *focus {
-            return validate_route(route, target);
+            return validate_route(route, &|h| owned_by(h, target));
         }
         let (chosen, route) = key_target(uia, target, last_clicked)?;
         if reject_ambiguous && matches!(chosen, winlist::KeyTarget::AmbiguousText(_)) {
@@ -746,7 +757,7 @@ impl WinInput {
             let Some(before) = rb.read_snapshot(uia, target) else {
                 return Ok(None);
             };
-            if validate_route(route, target)? != h || in_front(target) {
+            if validate_route(route, &|h| owned_by(h, target))? != h || in_front(target) {
                 return Err("stale_target".into());
             }
             let mut result = 0usize;
@@ -967,21 +978,19 @@ fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
 fn check_drive_batch(
     records: &[Record],
     points: &mut impl Iterator<Item = (f64, f64)>,
-    target: TargetBinding,
+    owns: &dyn Fn(HWND) -> bool,
     route: Option<winlist::KeyRoute>,
     screen: keys::VirtualScreen,
-    bench_hwnd: Option<isize>,
+    benchmark: bool,
 ) -> Result<(), String> {
     let mut at = None;
     for record in records {
         match *record {
             Record::Key { flags, .. } if flags & keys::KEYEVENTF_KEYUP == 0 => {
                 let route = route.ok_or("off_target_window")?;
-                validate_route(route, target)?;
+                validate_route(route, owns)?;
                 // SAFETY: read-only query immediately before SendInput.
-                if unsafe { GetForegroundWindow() }.0 as isize != route.top
-                    || bench_hwnd.is_some_and(|raw| raw != route.top)
-                {
+                if unsafe { GetForegroundWindow() }.0 as isize != route.top {
                     return Err("off_target_window".into());
                 }
             }
@@ -1005,8 +1014,9 @@ fn check_drive_batch(
                     unsafe { GetCursorPos(&mut point) }.map_err(err("cursor"))?;
                 }
                 let hit = unsafe { WindowFromPoint(point) };
-                // Two disposable windows can share one browser process.
-                if !owned_by(hit, target) || bench_hwnd.is_some_and(|raw| raw != probe::root_of(hit).0 as isize) {
+                // A click may open or close an owned popup. Both the hit and
+                // the current foreground must stay under the pinned root.
+                if !owns(hit) || (benchmark && !owns(unsafe { GetForegroundWindow() })) {
                     return Err("off_target_window".into());
                 }
             }
@@ -1026,27 +1036,12 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
-        let target = if std::env::var_os("FREEFALL_BENCH_WINDOWS").is_some() {
-            if std::env::var_os("FREEFALL_BENCH_SWITCH").is_some() {
-                return Err("benchmark: input outside disposable browser".into());
-            }
-            if std::env::var_os("FREEFALL_BENCH_CROSS_APP").is_some() {
-                let Some((_hwnd, binding)) = probe::bench_foreground_window()? else {
-                    return Err("benchmark: foreground outside disposable windows".into());
-                };
-                Some(binding)
-            } else if let Some((hwnd, binding)) = probe::bench_window("Brave")? {
-                // SAFETY: read-only foreground query.
-                if unsafe { GetForegroundWindow() } != hwnd {
-                    return Err("benchmark: input outside disposable browser".into());
-                }
-                Some(binding)
-            } else {
-                return Err("benchmark: input outside disposable browser".into());
-            }
-        } else {
-            target
-        };
+        // Start with the HWND observed for this command's receipt. Never
+        // reselect a different registered window partway through a command.
+        let bench = probe::bench_foreground_window(self.bench_hwnd.take())?;
+        let target = bench.map(|(_, binding)| binding).or(target);
+        let bench_root = bench.map(|(root, _)| root);
+        let owns = |h| target.is_none_or(|t| matches_target(h, t, bench_root));
         // Only the batch right after a Start-key line (a `wait` between them
         // aside) may see Start come forward while it types (public #3045).
         let after_start = self.start_key_at.is_some_and(|t| t.elapsed() <= START_KEY_FRESH);
@@ -1059,7 +1054,7 @@ impl WinInput {
             &keys::held_vks(&self.held),
         )?;
         let mut route = None;
-        if let Some(target) = target {
+        if target.is_some() {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
             let mut cursor = POINT::default();
@@ -1070,29 +1065,25 @@ impl WinInput {
             };
             let on_target = |x: f64, y: f64| {
                 // SAFETY: a plain query; the window is checked against the target.
-                owned_by(
-                    unsafe {
-                        WindowFromPoint(POINT {
-                            x: x.floor() as i32,
-                            y: y.floor() as i32,
-                        })
-                    },
-                    target,
-                )
+                owns(unsafe {
+                    WindowFromPoint(POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    })
+                })
             };
-            keys::require_on_target(
-                events,
-                (cursor.x as f64, cursor.y as f64),
-                &on_target,
-                owned_by(front, target),
-            )?;
+            let in_front = owns(front);
+            if bench.is_some() && !in_front {
+                return Err("benchmark: foreground outside disposable windows".into());
+            }
+            keys::require_on_target(events, (cursor.x as f64, cursor.y as f64), &on_target, in_front)?;
             if events
                 .iter()
                 .any(|e| matches!(e, PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. }))
             {
-                let gui = thread_focus(front, target)?;
+                let gui = thread_focus(front, &owns)?;
                 let h = probe::hwnd(winlist::first_window(&[gui.focus.0, gui.caret.0], front.0 as isize));
-                let initial = key_route(front, h, target)?;
+                let initial = key_route(front, h, &owns)?;
                 if initial.focus != gui {
                     return Err("stale_target".into());
                 }
@@ -1110,7 +1101,7 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let on_target = |w: isize| owns(probe::hwnd(w));
         let is_start =
             |w: isize| probe::image_path(probe::pid_of(probe::hwnd(w))).is_some_and(|p| keys::is_start_image(&p));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
@@ -1128,8 +1119,8 @@ impl WinInput {
             &layout_fn(layout),
             &mut self.held,
             &mut |records| {
-                if let Some(t) = target
-                    && let Err(why) = check_drive_batch(records, &mut points, t, route, screen, self.bench_hwnd)
+                if target.is_some()
+                    && let Err(why) = check_drive_batch(records, &mut points, &owns, route, screen, bench.is_some())
                 {
                     stopped = Some(why);
                     return 0;

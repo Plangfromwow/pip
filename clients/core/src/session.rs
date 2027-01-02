@@ -385,6 +385,7 @@ fn bench_shortcut_allowed(line: &Line) -> bool {
             [key] => matches!(
                 key.as_str(),
                 "escape" | "backspace" | "delete" | "forwarddelete" | "return"
+                    | "up" | "down" | "left" | "right" | "space" | "tab"
                     | "1" | "2" | "3" | "4" | "5" | "6" | "7"
             ),
             [modifier, key] => modifier == "control" && matches!(key.as_str(), "l" | "t" | "a" | "z"),
@@ -2289,6 +2290,30 @@ mod tests {
             opened.borrow().as_slice(),
             ["https://example.com", "https://example.com/again"]
         );
+    }
+
+    #[test]
+    fn disposable_forms_allow_plain_navigation_only() {
+        for line in [
+            "press Down",
+            "press Enter",
+            "press Up",
+            "press ArrowLeft",
+            "press Right",
+            "press Tab",
+            "press Space",
+        ] {
+            assert!(bench_shortcut_allowed(&lines::parse(line).unwrap()), "{line}");
+        }
+        for line in [
+            "press alt+down",
+            "press win+left",
+            "press ctrl+tab",
+            "press alt+space",
+            "hold down",
+        ] {
+            assert!(!bench_shortcut_allowed(&lines::parse(line).unwrap()), "{line}");
+        }
     }
 
     #[test]
