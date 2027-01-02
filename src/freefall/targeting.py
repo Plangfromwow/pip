@@ -21,20 +21,52 @@ _APP_NAMES = {
     "t3 code": "T3 Code",
     "visual studio code": "VS Code",
     "vs code": "VS Code",
+    "windows terminal": "Terminal",
+    "file explorer": "File Explorer",
     "google chrome": "Chrome",
     "microsoft edge": "Edge",
     "brave browser": "Brave",
     "brave": "Brave",
     "chrome": "Chrome",
     "edge": "Edge",
+    "firefox": "Firefox",
     "notepad": "Notepad",
     "mspaint": "Paint",
     "paint": "Paint",
+    "explorer": "File Explorer",
+    "terminal": "Terminal",
+    "powershell": "Terminal",
+    "calculator": "Calculator",
+    "calc": "Calculator",
     "vscode": "VS Code",
     "figma": "Figma",
     "slack": "Slack",
     "discord": "Discord",
+    "obsidian": "Obsidian",
+    "spotify": "Spotify",
     "t3": "T3",
+}
+
+# Canonical executable/process-stem aliases for recognized spoken app names.
+# Matching stays bound to process identity (`window["app"]`), never untrusted tab titles.
+_APP_EXE_ALIASES: dict[str, tuple[str, ...]] = {
+    "brave": ("brave", "brave browser"),
+    "chrome": ("chrome", "google chrome"),
+    "edge": ("edge", "msedge", "microsoft edge"),
+    "firefox": ("firefox",),
+    "notepad": ("notepad",),
+    "paint": ("paint", "mspaint"),
+    "vs code": ("vs code", "vscode", "code", "visual studio code"),
+    "file explorer": ("file explorer", "explorer"),
+    "terminal": ("terminal", "windowsterminal", "windows terminal", "wt", "powershell", "pwsh"),
+    "calculator": ("calculator", "calculatorapp", "calc"),
+    "t3": ("t3", "t3 code", "t3-code"),
+    "t3 code": ("t3 code", "t3-code", "t3"),
+    "figma": ("figma",),
+    "slack": ("slack",),
+    "discord": ("discord",),
+    "obsidian": ("obsidian",),
+    "spotify": ("spotify",),
 }
 
 _SITE_NAMES = {
@@ -107,7 +139,9 @@ _NUMBER_WORDS = {
     "ten": 10,
 }
 
-_BROWSER_RE = re.compile(r"(?<![a-z])(?:brave|chrome|chromium|edge|firefox|safari|arc|opera|vivaldi|browser)(?![a-z])")
+_BROWSER_RE = re.compile(
+    r"(?<![a-z])(?:brave|chrome|chromium|msedge|edge|firefox|safari|arc|opera|vivaldi|browser)(?![a-z])"
+)
 
 _ACTION_RE = re.compile(
     r"\b(?:draw|write|type|click|press|fill|edit|create|make|add|erase|delete|read|"
@@ -425,16 +459,33 @@ def _contains(text, term: str | None) -> bool:
     return all(any(_token_matches(tt, qt) for tt in t_tokens) for qt in q_tokens)
 
 
+def _norm_app_name(name: str) -> str:
+    low = " ".join(name.strip().lower().split())
+    if low.endswith(".exe"):
+        low = low[:-4].strip()
+    return low
+
+
 def _app_matches(window: dict, app: str) -> bool:
     window_app = window.get("app")
     if not isinstance(window_app, str) or not app:
         return False
-    if window_app.strip().lower() == app.strip().lower():
+    win_norm = _norm_app_name(window_app)
+    app_norm = _norm_app_name(app)
+    if not win_norm or not app_norm:
+        return False
+    if win_norm == app_norm:
         return True
+    aliases = _APP_EXE_ALIASES.get(app_norm)
+    if aliases:
+        for alias in aliases:
+            if win_norm == alias or re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", win_norm):
+                return True
+        return False
     return bool(
         re.search(
-            rf"(?<![a-z0-9]){re.escape(app.strip().lower())}(?![a-z0-9])",
-            window_app.lower(),
+            rf"(?<![a-z0-9]){re.escape(app_norm)}(?![a-z0-9])",
+            win_norm,
         )
     )
 

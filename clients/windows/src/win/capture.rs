@@ -1033,7 +1033,7 @@ impl Capture for WinCapture {
                     refocused = true;
                 }
                 if elapsed >= Duration::from_millis(600) {
-                    break;
+                    return Err(format!("could not focus '{label}'"));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -1381,12 +1381,16 @@ fn window_match_aliases(needle: &str) -> Vec<&'static str> {
         "edge" | "microsoft edge" => vec!["msedge", "edge"],
         "firefox" => vec!["firefox"],
         "t3" | "t3 code" | "t3-code" => vec!["t3 code", "t3-code", "t3"],
-        "vscode" | "vs code" | "code" | "visual studio code" => vec!["visual studio code", "code"],
-        "terminal" | "windows terminal" | "powershell" => vec!["windowsterminal", "powershell", "pwsh", "terminal"],
+        "vscode" | "vs code" | "code" | "visual studio code" => vec!["visual studio code", "code", "vscode"],
+        "terminal" | "windows terminal" | "powershell" => {
+            vec!["windowsterminal", "wt", "powershell", "pwsh", "terminal"]
+        }
         "paint" | "mspaint" => vec!["mspaint", "paint"],
         "notepad" => vec!["notepad"],
         "explorer" | "file explorer" => vec!["file explorer", "explorer"],
         "calculator" | "calc" => vec!["calculator", "calculatorapp", "calc"],
+        "obsidian" => vec!["obsidian"],
+        "spotify" => vec!["spotify"],
         _ => Vec::new(),
     }
 }
@@ -1397,6 +1401,16 @@ fn score_window_match(needle: &str, aliases: &[&str], title: &str, exe: &str, ic
     let exe_stem = exe_low.strip_suffix(".exe").unwrap_or(&exe_low);
     if title_low.is_empty() && exe_stem.is_empty() {
         return None;
+    }
+    // For recognized application names, require compatible process identity so an
+    // unrelated browser tab titled "Notepad — Windows tips" cannot beat Notepad.
+    if !aliases.is_empty() && !exe_stem.is_empty() && exe_stem != "applicationframehost" {
+        let exe_ok = exe_stem == needle
+            || exe_stem.contains(needle)
+            || aliases.iter().any(|alias| exe_stem == *alias || exe_stem.contains(*alias));
+        if !exe_ok {
+            return None;
+        }
     }
     let mut best: Option<u32> = None;
     let mut consider = |score: u32| {
@@ -1731,5 +1745,13 @@ mod tests {
 
         let browser_aliases = window_match_aliases("browser");
         assert!(score_window_match("browser", &browser_aliases, "Excalidraw - Brave", "brave.exe", false).is_some());
+
+        // Browser tabs whose title mentions another recognized app must not spoof that app.
+        let notepad_aliases = window_match_aliases("notepad");
+        assert!(score_window_match("notepad", &notepad_aliases, "Notepad - Windows tips - Brave", "brave.exe", false).is_none());
+        assert!(score_window_match("notepad", &notepad_aliases, "Untitled - Notepad", "notepad.exe", true).is_some());
+        let vscode_aliases = window_match_aliases("vs code");
+        assert!(score_window_match("vs code", &vscode_aliases, "main.rs - Visual Studio Code", "Code.exe", false).is_some());
+        assert!(score_window_match("vs code", &vscode_aliases, "VS Code docs - Brave", "brave.exe", false).is_none());
     }
 }

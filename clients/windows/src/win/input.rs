@@ -1026,13 +1026,24 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
-        let target = if let Some((hwnd, binding)) = probe::bench_window("Brave")? {
-            // Switching trials allow only open_target, never typing or clicks.
-            // SAFETY: read-only foreground query.
-            if std::env::var_os("FREEFALL_BENCH_SWITCH").is_some() || unsafe { GetForegroundWindow() } != hwnd {
+        let target = if std::env::var_os("FREEFALL_BENCH_WINDOWS").is_some() {
+            if std::env::var_os("FREEFALL_BENCH_SWITCH").is_some() {
                 return Err("benchmark: input outside disposable browser".into());
             }
-            Some(binding)
+            if std::env::var_os("FREEFALL_BENCH_CROSS_APP").is_some() {
+                let Some((_hwnd, binding)) = probe::bench_foreground_window()? else {
+                    return Err("benchmark: foreground outside disposable windows".into());
+                };
+                Some(binding)
+            } else if let Some((hwnd, binding)) = probe::bench_window("Brave")? {
+                // SAFETY: read-only foreground query.
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    return Err("benchmark: input outside disposable browser".into());
+                }
+                Some(binding)
+            } else {
+                return Err("benchmark: input outside disposable browser".into());
+            }
         } else {
             target
         };

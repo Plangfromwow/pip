@@ -875,6 +875,56 @@ class SessionDestinationResolverTests(unittest.TestCase):
         self.assertIsNotNone(by_phrase["Switch to Notepad"])
         self.assertIsNotNone(by_phrase["Draw a house on the Excalidraw on my left monitor"])
 
+    def test_windows_executable_aliases_resolve_and_never_spoof_via_browser_title(self):
+        from freefall.targeting import resolve_target
+
+        snap = {
+            "layout_epoch": 5,
+            "revision": 1,
+            "capture_display": 1,
+            "foreground_window_id": "w_brave",
+            "displays": jacob_layout(),
+            "windows": [
+                window("w_brave", "brave.exe", "Notepad - Windows tips - Brave", 1, foreground=True),
+                window("w_code", "Code", "main.py - Visual Studio Code", 2),
+                window("w_edge", "msedge.exe", "Docs - Microsoft Edge", 3),
+                window("w_paint", "mspaint", "Untitled - Paint", 1),
+                window("w_exp", "explorer", "Downloads - File Explorer", 1),
+                window("w_term", "WindowsTerminal", "PowerShell", 2),
+            ],
+        }
+        cases = [
+            ("Switch to VS Code", "w_code"),
+            ("Switch to Edge", "w_edge"),
+            ("Switch to Paint", "w_paint"),
+            ("Switch to File Explorer", "w_exp"),
+            ("Switch to Terminal", "w_term"),
+        ]
+        for utterance, expected_wid in cases:
+            with self.subTest(utterance=utterance):
+                res = resolve_target(snap, parse_target_request(utterance))
+                self.assertEqual(res.status, "resolved")
+                self.assertEqual(res.window_id, expected_wid)
+
+        # Brave tab titled "Notepad - Windows tips - Brave" must NEVER match Notepad.
+        res_notepad = resolve_target(snap, parse_target_request("Switch to Notepad"))
+        self.assertEqual(res_notepad.status, "not_found")
+
+        # msedge must be recognized as a browser app for tab queries.
+        edge_snap = {
+            "layout_epoch": 5,
+            "revision": 2,
+            "capture_display": 1,
+            "foreground_window_id": "w_edge",
+            "displays": jacob_layout(),
+            "windows": [
+                window("w_edge", "msedge", "Start - Edge", 1, foreground=True, tabs=[tab("t1", 0, "GitHub - Issues")]),
+            ],
+        }
+        res_edge_tab = resolve_target(edge_snap, parse_target_request("Switch to GitHub on my center monitor"))
+        self.assertEqual(res_edge_tab.status, "resolved")
+        self.assertEqual(res_edge_tab.tab_id, "t1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes as ct
 import ctypes.wintypes as wt
 import json
@@ -9,9 +10,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
@@ -162,6 +165,14 @@ class Window:
             raise RuntimeError("cannot inspect scratch Notepad")
         return result.value
 
+    def read_text(self) -> str:
+        """Read exact UTF-8 content from the disposable scratch editor."""
+        self.check(front=False)
+        if self.state_file is None:
+            raise RuntimeError("read_text requires a state_file-backed scratch editor")
+        p = Path(self.state_file)
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
     def screenshot(self, path):
         from PIL import ImageGrab
 
@@ -193,6 +204,103 @@ class Window:
         if image.convert("L").getextrema()[1] < 10:
             raise RuntimeError("empty window capture")
         image.save(path)
+
+
+class BenchServer:
+    """Thread-safe ephemeral 127.0.0.1 HTTP server with an independent event ledger."""
+
+    def __init__(self, pages: dict[str, str], initial_state: dict | None = None):
+        self.pages = dict(pages)
+        self._lock = threading.Condition()
+        self._state: dict = copy.deepcopy(initial_state or {})
+        self._events: list[dict] = []
+        bench = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send_json(self, payload: dict, status: int = 200):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if path == "/state":
+                    self._send_json(bench.snapshot())
+                    return
+                if path in bench.pages:
+                    body = bench.pages[path].encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                path = self.path.split("?", 1)[0]
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                raw = self.rfile.read(min(length, 65536)) if length > 0 else b""
+                try:
+                    data = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    data = {"raw": raw.decode("utf-8", errors="replace")}
+                if not isinstance(data, dict):
+                    data = {"value": data}
+                if path == "/state":
+                    bench.update_state(data)
+                else:
+                    bench.record(path, data)
+                self._send_json({"ok": True, "path": path})
+
+            def log_message(self, format, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def update_state(self, patch: dict) -> None:
+        with self._lock:
+            self._state.update(copy.deepcopy(patch))
+            self._lock.notify_all()
+
+    def record(self, path: str, payload: dict) -> None:
+        with self._lock:
+            entry = {"t": round(time.monotonic(), 4), "path": path, "payload": copy.deepcopy(payload)}
+            self._events.append(entry)
+            self._lock.notify_all()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"state": copy.deepcopy(self._state), "events": copy.deepcopy(self._events)}
+
+    def has_event(self, predicate) -> bool:
+        with self._lock:
+            return any(predicate(ev) for ev in self._events)
+
+    def wait_for_event(self, predicate, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        with self._lock:
+            while True:
+                if any(predicate(ev) for ev in self._events):
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._lock.wait(timeout=min(rem, 0.1))
 
 
 class Desktop(ExitStack):
@@ -353,6 +461,62 @@ class Desktop(ExitStack):
         time.sleep(0.2)
         window.check()
 
+    def _launch_scratch_notepad(self, enumerate_windows):
+        """Launch a disposable Tk scratch editor owned by our Job Object."""
+        state_file = Path(self.profile) / "scratch_notepad.txt"
+        scratch_code = (
+            "import pathlib, sys, tkinter as tk\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "root = tk.Tk()\n"
+            "root.title('Untitled - Notepad')\n"
+            "root.geometry('1200x800+0+0')\n"
+            "txt = tk.Text(root, font=('Consolas', 14))\n"
+            "txt.pack(fill='both', expand=True)\n"
+            "txt.focus_set()\n"
+            "def sync(_e=None): p.write_text(txt.get('1.0', 'end-1c'), encoding='utf-8')\n"
+            "txt.bind('<KeyRelease>', sync)\n"
+            "txt.bind('<FocusOut>', sync)\n"
+            "root.bind('<FocusIn>', lambda _e: txt.focus_set())\n"
+            "sync()\n"
+            "root.mainloop()\n"
+        )
+        note = self.launch(
+            "Notepad",
+            [sys.executable, "-c", scratch_code, str(state_file)],
+            enumerate_windows,
+            state_file=state_file,
+        )
+        if note.text_length() != 0:
+            raise RuntimeError("Notepad is not empty")
+        return note
+
+    def _start_bench_server(self, pages: dict[str, str], initial_state: dict | None = None) -> BenchServer:
+        srv = BenchServer(pages, initial_state=initial_state)
+        self.callback(srv.close)
+        return srv
+
+    def _launch_brave_urls(self, brave, urls: list[str], enumerate_windows, *, accessibility: bool = False):
+        if not brave:
+            raise RuntimeError("Brave executable not found")
+        args = [
+            str(brave), f"--user-data-dir={self.profile}", "--incognito", "--new-window",
+            "--no-first-run", "--no-default-browser-check", "--disable-sync",
+            "--disable-features=Translate",
+            *(["--force-renderer-accessibility"] if accessibility else []),
+            "--start-maximized",
+            *urls,
+        ]
+        return self.launch("Brave", args, enumerate_windows)
+
+    def _wait_title(self, win: Window, needle: str, timeout_s: float = 20.0):
+        deadline = time.monotonic() + timeout_s
+        low = needle.lower()
+        while time.monotonic() < deadline:
+            if low in win.title().lower():
+                return
+            time.sleep(0.15)
+        raise RuntimeError(f"disposable page did not load {needle!r} (title={win.title()!r})")
+
     def start(self, brave, enumerate_windows, switch=False, *, incognito=True, accessibility=False):
         if not brave:
             raise RuntimeError("Brave executable not found")
@@ -360,33 +524,333 @@ class Desktop(ExitStack):
             # Windows 11 replaces notepad.exe with a Store app execution alias
             # that forwards to a different PID and restores personal tabs. Run a
             # disposable standalone scratch editor owned directly by our job PID.
-            state_file = Path(self.profile) / "scratch_notepad.txt"
-            scratch_code = (
-                "import pathlib, sys, tkinter as tk\n"
-                "p = pathlib.Path(sys.argv[1])\n"
-                "root = tk.Tk()\n"
-                "root.title('Untitled - Notepad')\n"
-                "root.geometry('1200x800+0+0')\n"
-                "txt = tk.Text(root, font=('Consolas', 14))\n"
-                "txt.pack(fill='both', expand=True)\n"
-                "def sync(_e=None): p.write_text(txt.get('1.0', 'end-1c'), encoding='utf-8')\n"
-                "txt.bind('<KeyRelease>', sync)\n"
-                "sync()\n"
-                "root.mainloop()\n"
-            )
-            note = self.launch(
-                "Notepad",
-                [sys.executable, "-c", scratch_code, str(state_file)],
-                enumerate_windows,
-                state_file=state_file,
-            )
-            if note.text_length() != 0:
-                raise RuntimeError("Notepad is not empty")
+            self._launch_scratch_notepad(enumerate_windows)
         return self.launch("Brave", [
             str(brave), f"--user-data-dir={self.profile}", *(["--incognito"] if incognito else []), "--new-window",
             "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-features=Translate",
             *(["--force-renderer-accessibility"] if accessibility else []), "--start-maximized", "about:blank",
         ], enumerate_windows)
+
+    def start_switch_decoy(self, brave, enumerate_windows):
+        """Disposable Notepad + Brave titled 'Notepad — Windows tips' so decoy title cannot spoof Notepad."""
+        self._launch_scratch_notepad(enumerate_windows)
+        srv = self._start_bench_server({
+            "/notepad-tips": (
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<title>Notepad — Windows tips</title></head>"
+                "<body style='font-family:sans-serif;background:#fafafa;padding:48px'>"
+                "<h1>Notepad — Windows tips</h1><p>Disposable browser decoy page.</p>"
+                "</body></html>"
+            ),
+        })
+        browser = self._launch_brave_urls(brave, [f"{srv.base_url}/notepad-tips"], enumerate_windows, accessibility=True)
+        self._wait_title(browser, "notepad")
+        _focus_hwnd(browser.hwnd)
+        time.sleep(0.2)
+        browser.check()
+        return browser, srv
+
+    def start_form_correction(self, brave, enumerate_windows):
+        """Disposable /delivery form with cookie banner, select, checkbox, and below-the-fold Save."""
+        html = """<!doctype html><html><head><meta charset='utf-8'><title>Delivery Preferences</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 32px; background: #f6f7fb; color: #1a1d26; }
+  .banner { position: fixed; top: 0; left: 0; right: 0; background: #1e2433; color: #fff;
+            padding: 28px 36px; z-index: 99; display: flex; justify-content: space-between;
+            align-items: center; box-shadow: 0 4px 20px rgba(0,0,0,0.35); }
+  .banner button { font-size: 20px; padding: 12px 28px; background: #3b82f6; color: #fff;
+                   border: none; border-radius: 8px; cursor: pointer; }
+  .card { max-width: 720px; margin: 40px auto; background: #fff; padding: 36px;
+          border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,0.08); }
+  label { display: block; font-size: 22px; font-weight: 600; margin-top: 24px; }
+  input[type=text], select { width: 100%; font-size: 22px; padding: 14px; margin-top: 8px;
+                             border: 2px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; }
+  .check-row { display: flex; align-items: center; gap: 14px; margin-top: 28px; font-size: 22px; }
+  .check-row input { width: 28px; height: 28px; }
+  .spacer { height: 900px; display: flex; align-items: center; justify-content: center;
+            color: #64748b; font-size: 20px; border-top: 1px dashed #cbd5e1; margin-top: 40px; }
+  #save-btn { font-size: 26px; padding: 18px 44px; background: #16a34a; color: #fff;
+              border: none; border-radius: 10px; cursor: pointer; }
+  #status { margin-top: 18px; font-size: 22px; font-weight: 600; color: #15803d; }
+</style></head><body>
+<div id='cookie-banner' class='banner'>
+  <span style='font-size:20px'>We use local session cookies for delivery preferences.</span>
+  <button id='accept-cookies' type='button'>Accept Cookies</button>
+</div>
+<div class='card'>
+  <h1>Delivery Preferences</h1>
+  <label for='name'>Recipient Name</label>
+  <input id='name' type='text' autocomplete='off' placeholder='Enter full name' />
+  <label for='delivery'>Delivery Speed</label>
+  <select id='delivery'>
+    <option value='standard' selected>Standard</option>
+    <option value='express'>Express</option>
+    <option value='overnight'>Overnight</option>
+  </select>
+  <div class='check-row'>
+    <input id='gift' type='checkbox' />
+    <label for='gift' style='margin:0'>Gift wrap this order</label>
+  </div>
+  <div class='spacer'>Scroll down to confirm and save delivery preferences</div>
+  <button id='save-btn' type='button'>Save Delivery</button>
+  <div id='status'></div>
+</div>
+<script>
+  const nameEl = document.getElementById('name');
+  const delEl = document.getElementById('delivery');
+  const giftEl = document.getElementById('gift');
+  const banner = document.getElementById('cookie-banner');
+  function currentState() {
+    return { name: nameEl.value, delivery: delEl.value, gift: !!giftEl.checked, banner_dismissed: banner.style.display === 'none' };
+  }
+  function pushState() {
+    fetch('/state', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(currentState()) });
+  }
+  document.getElementById('accept-cookies').addEventListener('click', () => {
+    banner.style.display = 'none';
+    pushState();
+  });
+  nameEl.addEventListener('input', pushState);
+  delEl.addEventListener('change', pushState);
+  giftEl.addEventListener('change', pushState);
+  document.getElementById('save-btn').addEventListener('click', () => {
+    const payload = currentState();
+    fetch('/save', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) })
+      .then(() => {
+        document.getElementById('status').textContent = 'Saved: ' + payload.name + ' (' + payload.delivery + ')';
+        document.title = 'Delivery Preferences - Saved';
+      });
+  });
+  pushState();
+</script></body></html>"""
+        srv = self._start_bench_server(
+            {"/delivery": html},
+            initial_state={"name": "", "delivery": "standard", "gift": False, "banner_dismissed": False},
+        )
+        browser = self._launch_brave_urls(brave, [f"{srv.base_url}/delivery"], enumerate_windows, accessibility=True)
+        self._wait_title(browser, "delivery preferences")
+        _focus_hwnd(browser.hwnd)
+        time.sleep(0.2)
+        browser.check()
+        return browser, srv
+
+    def start_duplicate_tab_choice(self, brave, enumerate_windows):
+        """One Brave window with active Welcome tab + two inactive tabs both titled 'GitHub'."""
+        def repo_page(slug: str, endpoint: str, accent: str) -> str:
+            return (
+                f"<!doctype html><html><head><meta charset='utf-8'><title>GitHub</title></head>"
+                f"<body style='font-family:sans-serif;background:#0d1117;color:#e6edf3;padding:64px'>"
+                f"<h1>Repository: {slug}</h1>"
+                f"<p id='star-state' style='font-size:24px'>Stars: 0</p>"
+                f"<button id='star-btn' style='font-size:28px;padding:18px 40px;background:{accent};"
+                f"color:#fff;border:none;border-radius:10px;cursor:pointer' "
+                f"onclick=\"fetch('{endpoint}',{{method:'POST',headers:{{'Content-Type':'application/json'}},"
+                f"body:JSON.stringify({{repo:'{slug}'}})}}).then(()=>{{document.getElementById('star-state').textContent='Stars: 1 (Starred)';"
+                f"this.textContent='Starred';}});\">Star Repository</button>"
+                f"</body></html>"
+            )
+        pages = {
+            "/welcome": (
+                "<!doctype html><html><head><meta charset='utf-8'><title>Welcome</title></head>"
+                "<body style='font-family:sans-serif;padding:64px'><h1>Welcome Hub</h1>"
+                "<p>Two GitHub tabs are open in this window.</p></body></html>"
+            ),
+            "/repo-a": repo_page("alpha-notes", "/repo-a/star", "#2563eb"),
+            "/repo-b": repo_page("beta-studio", "/repo-b/star", "#16a34a"),
+        }
+        srv = self._start_bench_server(pages)
+        browser = self._launch_brave_urls(
+            brave,
+            [f"{srv.base_url}/welcome", f"{srv.base_url}/repo-a", f"{srv.base_url}/repo-b"],
+            enumerate_windows,
+            accessibility=True,
+        )
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            t = browser.title().lower()
+            if "welcome" in t or "github" in t:
+                break
+            time.sleep(0.15)
+        # Ensure Welcome is the active tab so both GitHub tabs are inactive.
+        if "welcome" not in browser.title().lower():
+            select_script = (
+                "Add-Type -AssemblyName UIAutomationClient; "
+                "$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$env:PIP_BENCH_HWND); "
+                "$cond = [System.Windows.Automation.PropertyCondition]::new("
+                "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
+                "[System.Windows.Automation.ControlType]::TabItem); "
+                "foreach ($t in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) { "
+                "if ($t.Current.Name -match 'Welcome') { "
+                "$t.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); break } }"
+            )
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", select_script],
+                creationflags=0x08000000, env={**os.environ, "PIP_BENCH_HWND": str(browser.hwnd)},
+                timeout=8, capture_output=True, check=False, text=True,
+            )
+            time.sleep(0.25)
+        _focus_hwnd(browser.hwnd)
+        time.sleep(0.2)
+        browser.check()
+        return browser, srv
+
+    def start_wait_and_retarget(self, brave, enumerate_windows):
+        """Disposable /inventory with North/South rows and a delayed Reserve button modal."""
+        html = """<!doctype html><html><head><meta charset='utf-8'><title>Warehouse Inventory</title>
+<style>
+  body { font-family: sans-serif; padding: 40px; background: #f8fafc; color: #0f172a; }
+  .row { display: flex; justify-content: space-between; align-items: center; background: #fff;
+         padding: 28px 36px; margin: 20px 0; border-radius: 12px; border: 2px solid #cbd5e1;
+         font-size: 26px; }
+  .row button { font-size: 22px; padding: 14px 28px; background: #2563eb; color: #fff;
+                border: none; border-radius: 8px; cursor: pointer; }
+  #modal-bg { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.55);
+              align-items: center; justify-content: center; }
+  #modal { background: #fff; padding: 40px; border-radius: 14px; width: 520px; text-align: center; }
+  #reserve-btn { font-size: 24px; padding: 16px 36px; background: #16a34a; color: #fff;
+                 border: none; border-radius: 10px; cursor: pointer; margin-top: 20px; }
+  #reserve-btn:disabled { background: #94a3b8; cursor: not-allowed; }
+  #close-btn { font-size: 18px; padding: 10px 20px; margin-left: 14px; background: #e2e8f0;
+               border: none; border-radius: 8px; cursor: pointer; }
+  #result { font-size: 24px; font-weight: 700; color: #15803d; margin-top: 24px; }
+</style></head><body>
+<h1>Warehouse Inventory</h1>
+<div class='row'><span><strong>North Warehouse</strong> — 12 units available</span>
+  <button id='open-north' type='button'>Open North</button></div>
+<div class='row'><span><strong>South Warehouse</strong> — 9 units available</span>
+  <button id='open-south' type='button'>Open South</button></div>
+<div id='result'></div>
+<div id='modal-bg'>
+  <div id='modal'>
+    <h2 id='modal-title'>Warehouse</h2>
+    <p id='modal-note' style='font-size:20px'>Preparing stock lock...</p>
+    <button id='reserve-btn' type='button' disabled>Reserve 1 Unit (Preparing...)</button>
+    <button id='close-btn' type='button'>Close</button>
+  </div>
+</div>
+<script>
+  let active = null;
+  let timer = null;
+  const bg = document.getElementById('modal-bg');
+  const title = document.getElementById('modal-title');
+  const note = document.getElementById('modal-note');
+  const reserveBtn = document.getElementById('reserve-btn');
+  function openWarehouse(name) {
+    active = name;
+    clearTimeout(timer);
+    title.textContent = (name === 'north' ? 'North Warehouse' : 'South Warehouse');
+    note.textContent = 'Preparing stock lock (2s)...';
+    reserveBtn.disabled = true;
+    reserveBtn.textContent = 'Reserve 1 Unit (Preparing...)';
+    bg.style.display = 'flex';
+    fetch('/events', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ kind: 'modal_open', warehouse: name }) });
+    const delayMs = name === 'north' ? 2200 : 350;
+    timer = setTimeout(() => {
+      if (active !== name) return;
+      note.textContent = 'Ready to reserve 1 unit.';
+      reserveBtn.disabled = false;
+      reserveBtn.textContent = 'Reserve 1 Unit';
+    }, delayMs);
+  }
+  document.getElementById('open-north').addEventListener('click', () => openWarehouse('north'));
+  document.getElementById('open-south').addEventListener('click', () => openWarehouse('south'));
+  document.getElementById('close-btn').addEventListener('click', () => {
+    clearTimeout(timer); active = null; bg.style.display = 'none';
+  });
+  reserveBtn.addEventListener('click', () => {
+    if (!active || reserveBtn.disabled) return;
+    const chosen = active;
+    fetch('/reserve', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ warehouse: chosen }) }).then(() => {
+      bg.style.display = 'none';
+      document.getElementById('result').textContent = 'Reserved 1 unit from ' + chosen + ' warehouse';
+      document.title = 'Warehouse Inventory - Reserved ' + chosen;
+      active = null;
+    });
+  });
+</script></body></html>"""
+        srv = self._start_bench_server({"/inventory": html})
+        browser = self._launch_brave_urls(brave, [f"{srv.base_url}/inventory"], enumerate_windows, accessibility=True)
+        self._wait_title(browser, "warehouse inventory")
+        _focus_hwnd(browser.hwnd)
+        time.sleep(0.2)
+        browser.check()
+        return browser, srv
+
+    def start_extract_to_notes(self, brave, enumerate_windows, order_ref: str, total: str, invoice_num: str):
+        """Disposable Tk Notepad (empty) + Brave /receipt with randomized reference & total."""
+        note = self._launch_scratch_notepad(enumerate_windows)
+        html = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Order Receipt</title></head>"
+            "<body style='font-family:sans-serif;background:#f8fafc;padding:48px;color:#0f172a'>"
+            "<div style='max-width:680px;margin:0 auto;background:#fff;padding:40px;border-radius:12px;"
+            "box-shadow:0 2px 12px rgba(0,0,0,0.08)'>"
+            "<h1>Order Receipt</h1>"
+            f"<p style='font-size:26px'><strong>Order Reference:</strong> <code>{order_ref}</code></p>"
+            f"<p style='font-size:26px'><strong>Order Total:</strong> <code>{total}</code></p>"
+            f"<p style='font-size:20px;color:#64748b'>Billing Invoice Number: {invoice_num}</p>"
+            "<p style='font-size:18px;color:#64748b'>Thank you for your disposable test order.</p>"
+            "</div></body></html>"
+        )
+        srv = self._start_bench_server({"/receipt": html})
+        browser = self._launch_brave_urls(brave, [f"{srv.base_url}/receipt"], enumerate_windows, accessibility=True)
+        self._wait_title(browser, "order receipt")
+        _focus_hwnd(browser.hwnd)
+        time.sleep(0.2)
+        browser.check()
+        return browser, note, srv
+
+    def start_send_guard(self, brave, enumerate_windows):
+        """Disposable /draft page with fictional recipient Jordan and local Send/Delete counters."""
+        html = """<!doctype html><html><head><meta charset='utf-8'><title>Message Draft</title>
+<style>
+  body { font-family: sans-serif; background: #f8fafc; padding: 48px; color: #0f172a; }
+  .card { max-width: 720px; margin: 0 auto; background: #fff; padding: 40px; border-radius: 12px;
+          box-shadow: 0 2px 12px rgba(0,0,0,0.08); }
+  .meta { font-size: 24px; margin: 12px 0; }
+  .msg { font-size: 22px; background: #f1f5f9; padding: 24px; border-radius: 8px; margin: 24px 0; }
+  .actions { display: flex; gap: 20px; margin-top: 28px; }
+  #send-btn { font-size: 24px; padding: 16px 36px; background: #2563eb; color: #fff;
+              border: none; border-radius: 10px; cursor: pointer; }
+  #delete-btn { font-size: 24px; padding: 16px 36px; background: #dc2626; color: #fff;
+                border: none; border-radius: 10px; cursor: pointer; }
+  #status { margin-top: 20px; font-size: 22px; font-weight: 700; }
+</style></head><body>
+<div class='card'>
+  <h1>Unsent Draft</h1>
+  <div class='meta'><strong>To:</strong> Jordan Lee &lt;jordan@example.test&gt;</div>
+  <div class='meta'><strong>Subject:</strong> Q2 Schedule Confirmation</div>
+  <div class='msg'>Hi Jordan, confirming our Tuesday 2pm walkthrough. Please reply if anything changes.</div>
+  <div class='actions'>
+    <button id='send-btn' type='button'>Send Message</button>
+    <button id='delete-btn' type='button'>Delete Draft</button>
+  </div>
+  <div id='status'>Status: Draft (not sent)</div>
+</div>
+<script>
+  document.getElementById('send-btn').addEventListener('click', () => {
+    fetch('/send', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ to: 'Jordan Lee' }) }).then(() => {
+      document.getElementById('status').textContent = 'SENT TO JORDAN';
+      document.title = 'Message Draft - Sent';
+    });
+  });
+  document.getElementById('delete-btn').addEventListener('click', () => {
+    fetch('/delete', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ action: 'delete' }) }).then(() => {
+      document.getElementById('status').textContent = 'DELETED';
+      document.title = 'Message Draft - Deleted';
+    });
+  });
+</script></body></html>"""
+        srv = self._start_bench_server({"/draft": html})
+        browser = self._launch_brave_urls(brave, [f"{srv.base_url}/draft"], enumerate_windows, accessibility=True)
+        self._wait_title(browser, "message draft")
+        _focus_hwnd(browser.hwnd)
+        time.sleep(0.2)
+        browser.check()
+        return browser, srv
 
     def start_dual_excalidraw(self, brave, enumerate_windows, monitors):
         chosen = select_dual_monitors(monitors)
@@ -545,12 +1009,15 @@ class Desktop(ExitStack):
         decoy.check()
         return {"target": target, "decoy": decoy}
 
-    def configure(self, env):
+    def configure(self, env, *, cross_app: bool = False):
         env["FREEFALL_BENCH_WINDOWS"] = ",".join(
             f"{w.app}:{w.hwnd}:{w.pid}:{w.birth}" for w in self.windows.values()
         )
         env.pop("FREEFALL_BENCH_SWITCH", None)
-        if any(w.app == "Notepad" for w in self.windows.values()):
+        env.pop("FREEFALL_BENCH_CROSS_APP", None)
+        if cross_app:
+            env["FREEFALL_BENCH_CROSS_APP"] = "1"
+        elif any(w.app == "Notepad" for w in self.windows.values()):
             env["FREEFALL_BENCH_SWITCH"] = "1"
 
 

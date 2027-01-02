@@ -85,21 +85,44 @@ pub fn dpi_aware() -> bool {
     unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) == DPI_AWARENESS_PER_MONITOR_AWARE }
 }
 
+fn parse_bench_allowlist(spec: &str) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    for raw in spec.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            return Err("malformed FREEFALL_BENCH_WINDOWS entry".into());
+        }
+        let mut it = part.split(':');
+        let app = it.next().map(str::trim).filter(|s| !s.is_empty()).ok_or("malformed FREEFALL_BENCH_WINDOWS app")?;
+        let hwnd = it.next().ok_or("malformed FREEFALL_BENCH_WINDOWS hwnd")?;
+        let pid = it.next().ok_or("malformed FREEFALL_BENCH_WINDOWS pid")?;
+        let birth = it.next().ok_or("malformed FREEFALL_BENCH_WINDOWS birth")?;
+        if it.next().is_some() {
+            return Err("malformed FREEFALL_BENCH_WINDOWS extra field".into());
+        }
+        let key = format!("hwnd:{hwnd}:{pid}:{birth}");
+        if crate::preview::parse_hwnd_hint(&key).is_none() {
+            return Err("malformed FREEFALL_BENCH_WINDOWS identity".into());
+        }
+        if let Some(prev) = map.insert(key, app.to_string())
+            && !prev.eq_ignore_ascii_case(app)
+        {
+            return Err("conflicting FREEFALL_BENCH_WINDOWS identity".into());
+        }
+    }
+    if map.is_empty() {
+        return Err("empty FREEFALL_BENCH_WINDOWS".into());
+    }
+    Ok(map)
+}
+
 pub fn refresh(snapshot: &mut DesktopSnapshot) -> Result<(), String> {
     snapshot.update_layout(layout())?;
     let raws = probe::fresh_raw_windows()?;
-    let bench_allow: Option<Vec<String>> = std::env::var("FREEFALL_BENCH_WINDOWS").ok().map(|spec| {
-        spec.split(',')
-            .filter_map(|part| {
-                let mut it = part.trim().split(':');
-                let _app = it.next()?;
-                let hwnd = it.next()?;
-                let pid = it.next()?;
-                let birth = it.next()?;
-                Some(format!("hwnd:{hwnd}:{pid}:{birth}"))
-            })
-            .collect()
-    });
+    let bench_allow: Option<HashMap<String, String>> = std::env::var("FREEFALL_BENCH_WINDOWS")
+        .ok()
+        .map(|spec| parse_bench_allowlist(&spec))
+        .transpose()?;
     // SAFETY: read-only foreground query.
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     snapshot.windows.clear();
@@ -109,13 +132,14 @@ pub fn refresh(snapshot: &mut DesktopSnapshot) -> Result<(), String> {
         if title.trim().is_empty() {
             continue;
         }
-        let Some((window_id, app)) = probe::inventory_identity(w) else {
+        let Some((window_id, mut app)) = probe::inventory_identity(w) else {
             continue;
         };
-        if let Some(allow) = &bench_allow
-            && !allow.iter().any(|allowed| allowed == &window_id)
-        {
-            continue;
+        if let Some(allow) = &bench_allow {
+            let Some(fixture_app) = allow.get(&window_id) else {
+                continue;
+            };
+            app = fixture_app.clone();
         }
         let [l, t, r, b] = w.bounds;
         let bounds_px = [l, t, r.saturating_sub(l), b.saturating_sub(t)];
@@ -305,5 +329,16 @@ mod identity_tests {
             assert_ne!(targets.register(replacement), first);
         }
         assert_eq!(targets.windows[&first], original);
+    }
+
+    #[test]
+    fn bench_allowlist_maps_exact_identities_and_rejects_malformed_or_conflicting() {
+        let map = parse_bench_allowlist("Brave:11:22:33,Notepad:44:55:66").unwrap();
+        assert_eq!(map.get("hwnd:11:22:33").map(String::as_str), Some("Brave"));
+        assert_eq!(map.get("hwnd:44:55:66").map(String::as_str), Some("Notepad"));
+        assert!(parse_bench_allowlist("Brave:11:22:33,Notepad:11:22:33").is_err());
+        assert!(parse_bench_allowlist("Brave:notanint:22:33").is_err());
+        assert!(parse_bench_allowlist("Brave:11:22").is_err());
+        assert!(parse_bench_allowlist("").is_err());
     }
 }

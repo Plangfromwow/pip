@@ -292,6 +292,36 @@ pub(super) fn bench_window(app: &str) -> Result<Option<(HWND, TargetBinding)>, S
     Ok(Some((h, target)))
 }
 
+pub(super) fn bench_foreground_window() -> Result<Option<(HWND, TargetBinding)>, String> {
+    let Some(spec) = std::env::var_os("FREEFALL_BENCH_WINDOWS") else {
+        return Ok(None);
+    };
+    let spec = spec.to_string_lossy();
+    // SAFETY: read-only foreground query.
+    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    let (hwnd, target) = bench_foreground_choice(&spec, front)
+        .ok_or("benchmark: foreground outside disposable windows")?;
+    let h = HWND(hwnd as *mut _);
+    if pid_of(h) != target.pid || start_time(target.pid) != Some(target.start_time) {
+        return Err("benchmark: window identity changed".into());
+    }
+    Ok(Some((h, target)))
+}
+
+fn bench_foreground_choice(spec: &str, front: isize) -> Option<(isize, TargetBinding)> {
+    if front == 0 {
+        return None;
+    }
+    for entry in spec.split(',') {
+        let (_, identity) = entry.split_once(':')?;
+        let (raw, pid, start_time) = crate::preview::parse_hwnd_hint(&format!("hwnd:{identity}"))?;
+        if raw == front {
+            return Some((raw, TargetBinding { pid, start_time }));
+        }
+    }
+    None
+}
+
 fn bench_choice(spec: &str, app: &str, hint: Option<&str>, front: isize) -> Option<(isize, TargetBinding)> {
     let mut entries = Vec::new();
     for entry in spec.split(',') {
@@ -318,6 +348,15 @@ fn multi_brave_bench_allowlist_entries() {
     assert_eq!(bench_choice(spec, "Brave", Some("hwnd:11:2:3"), 22).unwrap().0, 11);
     assert!(bench_choice(spec, "Brave", Some("hwnd:22:2:4"), 22).is_none());
     assert!(bench_choice(spec, "Brave", None, 0).is_none());
+}
+
+#[test]
+fn bench_foreground_choice_matches_any_registered_disposable_hwnd_only() {
+    let spec = "Brave:11:2:3,Notepad:44:5:6";
+    assert_eq!(bench_foreground_choice(spec, 11).unwrap().1.pid, 2);
+    assert_eq!(bench_foreground_choice(spec, 44).unwrap().1.pid, 5);
+    assert!(bench_foreground_choice(spec, 99).is_none());
+    assert!(bench_foreground_choice(spec, 0).is_none());
 }
 
 #[cfg(test)]
