@@ -741,16 +741,21 @@ impl Capture for WinCapture {
             return Err("wrong display".into());
         }
         if let Some((_, index, title)) = tab {
+            let expected_clean = super::browser_tabs::clean_tab_title(title);
             let read = || -> Result<bool, String> {
                 let tabs = super::browser_tabs::list_tabs(&window.key())?;
                 tabs.get(*index)
-                    .filter(|t| t.title == *title)
+                    .filter(|t| super::browser_tabs::clean_tab_title(&t.title) == expected_clean)
                     .map(|t| t.selected)
                     .ok_or("stale tab".into())
             };
             if !read()? {
-                let hint: String = title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-                super::browser_tabs::select_unique(&[window.raw], &hint, |_| verify_user().is_ok() && window.front())?;
+                super::browser_tabs::select_by_index(
+                    window.raw,
+                    *index,
+                    &expected_clean,
+                    |_| verify_user().is_ok() && window.front(),
+                )?;
             }
             if !read()? {
                 return Err("tab selection unverified".into());

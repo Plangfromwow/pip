@@ -720,5 +720,161 @@ class PendingTargetTests(unittest.TestCase):
         self.assertEqual(match_pending_reply(pending, "center", 1.0)["window_id"], 102)
 
 
+class GeneralTargetingHygieneTests(unittest.TestCase):
+    def test_clean_tab_title_strips_volatile_memory_usage_suffix(self):
+        from freefall.targeting import clean_tab_title
+
+        self.assertEqual(
+            clean_tab_title("Glendale Archives - YouTube - Memory usage - 438 MB"),
+            "Glendale Archives - YouTube",
+        )
+        self.assertEqual(clean_tab_title("Design Spec - Memory usage - 1.2 GB"), "Design Spec")
+        self.assertEqual(clean_tab_title("Memory usage dashboard"), "Memory usage dashboard")
+
+    def test_predicative_open_mention_is_not_treated_as_imperative_open(self):
+        p = parse_target_request("Yeah, it's open in Brave.")
+        self.assertEqual(p.app, "Brave")
+        self.assertFalse(p.is_open)
+        self.assertFalse(p.is_open_or_switch)
+
+        p2 = parse_target_request("It is open in Chrome right now.")
+        self.assertEqual(p2.app, "Chrome")
+        self.assertFalse(p2.is_open)
+        self.assertFalse(p2.is_open_or_switch)
+
+        imperative = parse_target_request("Open Brave")
+        self.assertTrue(imperative.is_open)
+        self.assertTrue(imperative.is_open_or_switch)
+
+    def test_arbitrary_tab_and_video_phrases_do_not_trigger_single_monitor_regex_hijack(self):
+        for phrase in (
+            "Do you see the Glendale Archive tab?",
+            "Yeah, go ahead and select that one.",
+            "It's the one that's called juniper atlas break out.",
+            "Can you pause the Glendale Archives video?",
+            "It is a brave tab that says Glendale Archives.",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertFalse(needs_target_query(phrase, monitor_count=1))
+
+    def test_contains_handles_normalized_titles_and_word_splits(self):
+        from freefall.targeting import _contains
+
+        self.assertTrue(_contains("Juniper Atlas BREAKOUT - YouTube - Memory usage - 312 MB", "break out"))
+        self.assertTrue(_contains("The Glendale Archives | The Story So Far - YouTube", "Glendale Archive"))
+        self.assertFalse(_contains("Docs - Memory usage - 438 MB", "438 MB"))
+
+
+class SessionDestinationResolverTests(unittest.TestCase):
+    def _make_session(self):
+        from freefall.config import Config
+        from freefall.server.session import Session
+
+        s = Session(Config(provider="fake:demo"), ws=object())
+        s.mode = "drive"
+        s.modes = {"dry-run", "drive"}
+        s.consent = True
+        s.capabilities = {"desktop.targets.v1"}
+        s.displays = {1: {}, 2: {}, 3: {}}
+        return s
+
+    def _snapshot(self):
+        return {
+            "layout_epoch": 4,
+            "revision": 9,
+            "capture_display": 1,
+            "foreground_window_id": "w1",
+            "displays": jacob_layout(),
+            "windows": [
+                window("w1", "Steam", "Slay the Spire 2", 1, foreground=True),
+                window(
+                    "w2",
+                    "Brave",
+                    "Video - Brave",
+                    2,
+                    tabs=[
+                        tab("t1", 0, "Design Doc", selected=True),
+                        tab("t2", 1, "Design Doc", selected=False),
+                        tab("t3", 2, "Glendale Archives - YouTube - Memory usage - 438 MB", selected=False),
+                    ],
+                ),
+            ],
+        }
+
+    def test_resolve_destination_uses_exact_snapshot_ids_and_rejects_stale_ids(self):
+        import asyncio
+
+        s = self._make_session()
+        snap = self._snapshot()
+
+        # Exact window_id + tab_id resolves even for duplicate tab titles!
+        dest = asyncio.run(s._resolve_destination({"op": "focus_window", "window_id": "w2", "tab_id": "t2"}, snap))
+        self.assertEqual(
+            dest,
+            {"op": "focus_window", "display": 2, "window_id": "w2", "tab_id": "t2", "layout_epoch": 4, "revision": 9},
+        )
+
+        # switch_tab by tab_id resolves uniquely
+        dest_tab = asyncio.run(s._resolve_destination({"op": "switch_tab", "tab_id": "t3"}, snap))
+        self.assertEqual(dest_tab["window_id"], "w2")
+        self.assertEqual(dest_tab["tab_id"], "t3")
+        self.assertEqual(dest_tab["display"], 2)
+
+        # Stale window_id / tab_id raises ValueError (never silently substitutes)
+        with self.assertRaisesRegex(ValueError, "Stale or unknown window_id"):
+            asyncio.run(s._resolve_destination({"op": "focus_window", "window_id": "w99"}, snap))
+        with self.assertRaisesRegex(ValueError, "Stale or unknown tab_id"):
+            asyncio.run(s._resolve_destination({"op": "switch_tab", "window_id": "w2", "tab_id": "t99"}, snap))
+
+        # Duplicate title lookup fails closed and asks for window_id/tab_id
+        with self.assertRaisesRegex(ValueError, "Multiple tabs matched"):
+            asyncio.run(s._resolve_destination({"op": "switch_tab", "title": "Design Doc"}, snap))
+
+        # switch_display resolves spatial label against snapshot
+        disp_dest = asyncio.run(s._resolve_destination({"op": "switch_display", "display": "right"}, snap))
+        self.assertEqual(disp_dest, {"op": "switch_display", "display": 3, "layout_epoch": 4, "revision": 9})
+
+    def test_fast_drive_routing_leaves_incidental_mentions_for_planner(self):
+        import asyncio
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        s = self._make_session()
+        captured: list[tuple[str, object]] = []
+
+        async def fake_plan(b, t, routine=None, logged=False, *, input_id=None, parsed=None):
+            captured.append((t.title, parsed))
+
+        dummy_brain = SimpleNamespace(cfg=SimpleNamespace(guide=False), typed_task=False, recording=None)
+
+        async def run_check():
+            with (
+                patch.dict(os.environ, {"FREEFALL_FAST_DRIVE": "1"}),
+                patch.object(s, "require_key", return_value=None),
+                patch.object(s, "planning_brain", return_value=dummy_brain),
+                patch.object(s, "plan", side_effect=fake_plan),
+            ):
+                for phrase in (
+                    "Yeah, it's open in Brave.",
+                    "Can you pause the Harbor Stream YouTube video?",
+                    "Do you see the Glendale Archive tab?",
+                    "Switch to Notepad",
+                    "Draw a house on the Excalidraw on my left monitor",
+                ):
+                    await s.start(phrase, mode="drive", user=True)
+                    if s.job is not None:
+                        await s.job
+                        s.job = None
+
+        asyncio.run(run_check())
+        by_phrase = dict(captured)
+        self.assertIsNone(by_phrase["Yeah, it's open in Brave."])
+        self.assertIsNone(by_phrase["Can you pause the Harbor Stream YouTube video?"])
+        self.assertIsNone(by_phrase["Do you see the Glendale Archive tab?"])
+        self.assertIsNotNone(by_phrase["Switch to Notepad"])
+        self.assertIsNotNone(by_phrase["Draw a house on the Excalidraw on my left monitor"])
+
+
 if __name__ == "__main__":
     unittest.main()

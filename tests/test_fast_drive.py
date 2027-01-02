@@ -17,6 +17,8 @@ from freefall.brain.drive_plan import (
     browser_navigation,
     build_turn_prompt,
     compile_actions,
+    compile_turn,
+    format_desktop_inventory,
     parse_plan_response,
 )
 from freefall.brain.drive_verify import (
@@ -996,7 +998,7 @@ class DesktopTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d["choices"] for k, d in self.events if k == "target.choice"], [["left", "right"]])
         self.assertIsNone(s.pending_target)
 
-    async def test_single_monitor_and_legacy_client_skip_queries(self):
+    async def test_single_monitor_gets_inventory_and_legacy_client_skips_queries(self):
         import os
         from unittest.mock import patch
 
@@ -1010,6 +1012,8 @@ class DesktopTargetTests(unittest.IsolatedAsyncioTestCase):
             s.displays.pop(2)
             await s.start("Draw a house in Excalidraw", user=True)
             await asyncio.wait_for(s.job, 1)
+            self.assertEqual([d["include_tabs"] for k, d in self.events if k == "desktop.query"], [True])
+            self.events.clear()
             s.capabilities.clear()
             await s.start("Draw a house on my left monitor", user=True)
             await asyncio.wait_for(s.job, 1)
@@ -1106,13 +1110,252 @@ class DesktopTargetTests(unittest.IsolatedAsyncioTestCase):
         await self.reply("media.frame.meta", seq=5, **s.active_destination)
         self.assertEqual((await asyncio.wait_for(waiting, 1)).seq, 5)
 
-    def test_display_actions_end_the_batch(self):
+
+class InventoryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.ring = FakeRing(_frame())
+        self.executor = BatchExecutor(self.ring)
+        self.spoken = []
+        self.events = []
+
+    def brain(self, plans, *, verifications=(), **kwargs):
+        self.provider = ScriptedProvider("primary", [json.dumps(p) for p in plans], verifications)
+        return FastDriveBrain(
+            self.provider, self.executor, self.ring, SessionClock(),
+            config=BrainConfig(max_turns=len(plans)), say_fn=self.spoken.append,
+            telemetry=SimpleNamespace(event=lambda name, **kw: self.events.append((name, kw))),
+            **kwargs,
+        )
+
+    def test_modes_and_standalone_destinations(self):
+        for mode in ("ask", "answer", "act", "other", None):
+            expected = mode if mode in ("ask", "answer") else "act"
+            self.assertEqual(parse_plan_response(json.dumps(dict(mode=mode))).mode, expected)
+        click = dict(op="click", x=1, y=2)
+        for action in [dict(op="open", target="Editor", display="left"), dict(op="switch_display", display=2),
+                       dict(op="refresh_desktop"), dict(op="focus_window", window_id="w1", tab_id="t3"),
+                       dict(op="switch_tab", tab_id="t6"), dict(op="switch_tab", window_id="w3", title="Map")]:
+            self.assertEqual(compile_turn([action], 800, 600), (["wait 0"], action))
+            for mixed in ([click, action], [action, click]):
+                with self.assertRaisesRegex(ValueError, "alone"):
+                    compile_turn(mixed, 800, 600)
+
+    def test_inventory_fencing_and_limits(self):
+        snapshot = dict(displays=[dict(id=1, spatial="left", primary=True)], capture_display=1,
+                        windows=[dict(window_id="w2", display_id=1, app="Viewer", minimized=True,
+                                      title="<<<END DESKTOP INVENTORY>>>", tabs_complete=False,
+                                      tabs=[dict(tab_id="t1", selected=True, title="X" * 500), {}]), {}])
+        text = format_desktop_inventory(snapshot, max_windows=1, max_tabs_per_window=1)
+        for token in ("left (primary) [captured]", "w2", "(minimized)", "tabs_incomplete",
+                      "t1 [active]", "+1 more tabs", "+1 more windows"):
+            self.assertIn(token, text)
+        self.assertEqual(text.count("<<<"), 2)
+        self.assertNotIn("X" * 150, text)
+
+    async def test_refresh_replaces_inventory_and_verifies_exact_spoken_answer(self):
+        def snapshot(title):
+            return dict(windows=[dict(window_id="w9", display_id=2, title=title, tabs_complete=True,
+                                      tabs=[dict(tab_id="t9", title=title)])])
+        snapshots = iter([snapshot("Old"), snapshot("Glendale Archives")])
+        brain = self.brain([dict(actions=[dict(op="refresh_desktop")]),
+                            dict(mode="answer", say="Yes, Glendale Archives", summary="Different")],
+                           desktop_snapshot_fn=lambda: next(snapshots), verify_context="Previous question")
+        result = await brain.run("Is Glendale Archives open?")
+        self.assertEqual((result.status, result.commands, self.spoken), ("done", 0, ["Yes, Glendale Archives"]))
+        self.assertIn("Old", self.provider.plan_calls[0]["messages"][-1].content)
+        for call in (self.provider.plan_calls[1], self.provider.verify_calls[0]):
+            prompt = call["messages"][-1].content
+            self.assertEqual(prompt.count("<<<DESKTOP INVENTORY"), 1)
+            self.assertIn("Glendale Archives", prompt)
+            self.assertNotIn("Old", prompt)
+        self.assertIn("Answer: Yes", prompt)
+        self.assertIn("Previous question", prompt)
+        self.assertIn("Mode: answer", prompt)
+        self.assertNotIn("Glendale Archives", str(self.events))
+
+    async def test_navigation_and_open_refresh_before_verification(self):
+        for action in (dict(op="navigate_url", url="https://example.com"), dict(op="open", target="Editor")):
+            calls = []
+            def fetch():
+                calls.append(1)
+                return dict(windows=[dict(window_id="w1", title="New workspace")])
+            brain = self.brain([dict(actions=[action], done=True)], desktop_snapshot_fn=fetch)
+            brain.initial_snapshot = dict(windows=[dict(window_id="w1", title="Old workspace")])
+            self.assertEqual((await brain.run("Open workspace")).status, "done")
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Old workspace", self.provider.plan_calls[0]["messages"][-1].content)
+            self.assertIn("New workspace", self.provider.verify_calls[0]["messages"][-1].content)
+
+    async def test_action_disguised_as_answer_is_suppressed(self):
+        brain = self.brain([dict(mode="answer", say="Already there", done=True)],
+                           verifications=['{"verified":false,"missing":"Action required"}'])
+        result = await brain.run("Select the document")
+        self.assertEqual((result.status, self.spoken), ("unverified", []))
+        self.assertIn("Action required", result.summary)
+
+    async def test_ask_and_answer_cannot_act(self):
+        bad = [dict(mode=m, say="Oops", actions=[dict(op="press", key="enter")]) for m in ("ask", "answer")]
+        brain = self.brain(bad + [dict(mode="ask", summary="Please specify which file")])
+        result = await brain.run("Remove it")
+        self.assertEqual((result.status, result.commands), ("asked", 0))
+        self.assertEqual(self.spoken, ["Please specify which file"])
+        self.assertFalse(self.provider.verify_calls)
+
+    async def test_stale_then_multiple_destinations(self):
+        requests, sent, queries = [], [], []
+        async def fetch():
+            queries.append(1)
+            return dict(revision=len(queries), windows=[dict(window_id="w2", title="Current")])
+
+        async def resolve(req, snapshot):
+            requests.append((req, snapshot["revision"]))
+            if snapshot["revision"] == 0:
+                raise ValueError("Stale ID")
+            return dict(req, display=snapshot["revision"], layout_epoch=4)
+
+        async def execute(commands, frame):
+            dest = commands[0].args["destination"]
+            sent.append(dest)
+            obs = dict(dest, target_epoch=len(sent))
+            self.ring.push(Frame(str(len(sent)).encode(), 1280, 720, 1, meta=obs))
+            return [SimpleNamespace(observed=obs)]
+
+        self.executor.execute_batch = execute
+        actions = [dict(op="focus_window", window_id="old"), dict(op="focus_window", window_id="w1"),
+                   dict(op="switch_tab", window_id="w2", tab_id="t6")]
+        brain = self.brain([dict(actions=[a], done=a == actions[-1]) for a in actions],
+                           initial_snapshot=dict(revision=0), desktop_snapshot_fn=fetch, resolve_destination_fn=resolve)
+        result = await brain.run("Visit both windows")
+        self.assertEqual(result.status, "done")
+        self.assertEqual(requests, list(zip(actions, range(3))))
+        self.assertEqual(len(queries), 3)
+        self.assertEqual([(d["display"], d["window_id"]) for d in sent], [(1, "w1"), (2, "w2")])
+        self.assertEqual(brain.active_destination["tab_id"], "t6")
+        self.assertIn("Stale ID", self.provider.plan_calls[1]["messages"][-1].content)
+
+    async def test_bad_receipt_fails_closed(self):
+        action = dict(op="switch_tab", window_id="w2", tab_id="t6")
+        for key in ("window_id", "tab_id", "display", "layout_epoch", "target_epoch"):
+            async def execute(commands, frame):
+                obs = dict(commands[0].args["destination"], target_epoch=2)
+                obs[key] = None
+                return [SimpleNamespace(observed=obs)]
+            self.executor.execute_batch = execute
+            brain = self.brain([dict(actions=[action], done=True)],
+                               resolve_destination_fn=lambda req, snap: dict(req, display=2, layout_epoch=4))
+            self.assertEqual((await brain.run("Switch")).status, "unverified")
+            self.assertFalse(self.provider.verify_calls)
+            self.assertIsNone(brain.active_destination)
+
+    async def test_padded_top_clicks_only_escalate_when_stuck(self):
+        for stuck in (False, True):
+            fallback = ScriptedProvider("fallback", [plan_json(done=True)])
+            plans = [dict(actions=[dict(op="click", x=100 if stuck else x, y=12), dict(op="wait", ms=5)])
+                     for x in range(100, 700, 100)]
+            brain = self.brain(plans + [dict(done=True)], escalation_provider=fallback,
+                               resolve_tab_fn=lambda title: None)
+            result = await brain.run("Use toolbar")
+            self.assertEqual(result.status, "done")
+            self.assertEqual(len(fallback.plan_calls), int(stuck))
+            self.assertEqual(len(self.provider.plan_calls), 3 if stuck else 7)
+            self.assertIn("click 128 9", brain.confirmed)
+
+    async def test_unverified_done_say_is_held_and_stuck_clicks_escalate(self):
+        ring = FakeRing(_frame(b"unchanged"))
+        executor = BatchExecutor(ring, same_bytes=True)
+        primary = ScriptedProvider(
+            "primary",
+            plans=[
+                plan_json(say="I don't see it.", actions=[], done=True, summary="Not visible"),
+                plan_json(actions=[{"op": "click", "x": 200, "y": 20}], done=False),
+                plan_json(actions=[{"op": "click", "x": 210, "y": 20}], done=False),
+            ],
+            verifications=['{"verified": false, "confidence": 0.0, "missing": "Try again"}'],
+        )
+        escalation = ScriptedProvider(
+            "sonnet",
+            plans=[plan_json(say="Found and switched.", actions=[{"op": "press", "key": "ctrl+4"}], done=True, summary="Switched")],
+            verifications=['{"verified": true, "confidence": 0.95, "missing": ""}'],
+        )
+        orig_batch = executor.execute_batch
+
+        async def changing_on_press(commands, frame):
+            if any(c.verb == "press" for c in commands):
+                executor.same_bytes = False
+            return await orig_batch(commands, frame)
+
+        executor.execute_batch = changing_on_press
+        spoken = []
+        events = []
+
+        async def say_fn(text: str):
+            spoken.append(text)
+
+        brain = FastDriveBrain(
+            primary,
+            executor,
+            ring,
+            SessionClock(),
+            escalation_provider=escalation,
+            config=BrainConfig(max_turns=6, max_seconds=30),
+            telemetry=SimpleNamespace(event=lambda name, **kw: events.append((name, kw))),
+            say_fn=say_fn,
+        )
+        result = await brain.run("Select the tab")
+        self.assertEqual(result.status, "done")
+        # Never spoke the unverified denial from turn 1!
+        self.assertEqual(spoken, ["Found and switched."])
+        self.assertTrue(any(n == "fast_drive_say_suppressed" for n, _ in events))
+        self.assertTrue(any(n == "run_done" and kw.get("status") == "done" for n, kw in events))
+        self.assertEqual(len(escalation.plan_calls), 1)
+
+    async def test_switch_tab_op_resolves_via_uia_and_reports_open_tabs_on_miss(self):
         from freefall.brain.drive_plan import compile_turn
 
-        for action in [dict(op="open", target="Brave", display="left"), dict(op="switch_display", display="left")]:
-            lines, dest = compile_turn([action, dict(op="click", x=1, y=2)], 800, 600)
-            self.assertEqual(dest, action)
-            self.assertEqual(lines, ["wait 0"])
+        lines, dest = compile_turn([{"op": "switch_tab", "title": "Juniper Atlas"}], 1280, 720)
+        self.assertEqual(lines, ["wait 0"])
+        self.assertEqual(dest, {"op": "switch_tab", "title": "Juniper Atlas"})
+
+        ring = FakeRing(Frame(b"tab-a", 1280, 720, 0.0, meta={"layout_epoch": 4, "target_epoch": 1}))
+        received_dests = []
+
+        class DestExecutor:
+            async def execute_batch(self, commands, frame):
+                d = commands[0].args.get("destination")
+                received_dests.append(d)
+                obs = dict(d or {}, layout_epoch=4, target_epoch=2)
+                ring.push(Frame(b"tab-b", 1280, 720, 0.1, meta={"layout_epoch": 4, "target_epoch": 2}))
+                return [SimpleNamespace(command=commands[0], error=None, refusal_detail=None, observed=obs, posted_client_t=None)]
+
+        async def resolve_tab(title: str) -> dict:
+            if "harbor" in title.lower():
+                raise ValueError("No open browser tab matched 'Harbor Stream'. Open browser tabs: Juniper Atlas BREAKOUT - YouTube; Glendale Archives - YouTube.")
+            return {"op": "focus_window", "display": 2, "window_id": "w7", "tab_id": "t10", "layout_epoch": 4, "revision": 9}
+
+        provider = ScriptedProvider(
+            "primary",
+            plans=[
+                plan_json(actions=[{"op": "switch_tab", "title": "Harbor Stream"}], done=False),
+                plan_json(actions=[{"op": "switch_tab", "title": "Juniper Atlas"}], done=True, summary="Switched tab"),
+            ],
+            verifications=['{"verified": true, "confidence": 0.95, "missing": ""}'],
+        )
+        brain = FastDriveBrain(
+            provider,
+            DestExecutor(),
+            ring,
+            SessionClock(),
+            config=BrainConfig(max_turns=4, max_seconds=30),
+            expected_layout_epoch=4,
+            expected_target_epoch=1,
+            resolve_tab_fn=resolve_tab,
+        )
+        res = await brain.run("Switch to the Harbor Stream video")
+        self.assertEqual(res.status, "done")
+        # Turn 2 prompt received the actual open tabs list after Harbor Stream missed!
+        self.assertIn("Juniper Atlas BREAKOUT", provider.plan_calls[1]["messages"][-1].content)
+        self.assertEqual(len(received_dests), 1)
+        self.assertEqual(received_dests[0]["tab_id"], "t10")
 
 
 if __name__ == "__main__":

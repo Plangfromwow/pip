@@ -415,6 +415,136 @@ class Desktop(ExitStack):
         decoy.check()
         return windows
 
+    def start_tab_followup(self, brave, enumerate_windows, monitors=None):
+        """Launch two disposable Brave windows backed by an ephemeral localhost server:
+        - decoy (foreground): 'Design Board'
+        - target (background / other monitor): hidden 'Glendale Archives' tab
+          with a clickable Play Video button + active 'Daily Stream' tab.
+        """
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        if not brave:
+            raise RuntimeError("Brave executable not found")
+        pages = {
+            "/design-board": (
+                "<!doctype html><html><head><meta charset='utf-8'><title>Design Board</title></head>"
+                "<body style='font-family:sans-serif;background:#f7f7f7;padding:40px'><h1>Design Board</h1></body></html>"
+            ),
+            "/daily-stream": (
+                "<!doctype html><html><head><meta charset='utf-8'><title>Daily Stream</title></head>"
+                "<body style='font-family:sans-serif;background:#181818;color:#eee;padding:40px'><h1>Daily Stream</h1></body></html>"
+            ),
+            "/glendale-archive": (
+                "<!doctype html><html><head><meta charset='utf-8'><title>Glendale Archives</title></head>"
+                "<body style='font-family:sans-serif;background:#111;color:#fff;display:flex;flex-direction:column;"
+                "align-items:center;justify-content:center;height:90vh;gap:24px'>"
+                "<h1 id='status'>Glendale Archives Video — Paused</h1>"
+                "<button id='play' style='font-size:36px;padding:24px 56px;background:#e53935;color:#fff;"
+                "border:none;border-radius:12px;cursor:pointer' "
+                "onclick=\"document.title='Glendale Archives - Playing';"
+                "document.getElementById('status').textContent='PLAYING: Glendale Archives';"
+                "this.textContent='Playing';this.style.background='#2e7d32';\">Play Video</button>"
+                "</body></html>"
+            ),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = pages.get(self.path, pages["/design-board"]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.callback(server.server_close)
+        self.callback(server.shutdown)
+
+        base = f"http://127.0.0.1:{port}"
+        common = [
+            str(brave), "--incognito", "--new-window", "--no-first-run",
+            "--no-default-browser-check", "--disable-sync", "--disable-features=Translate",
+            "--force-renderer-accessibility",
+        ]
+        target_args = [*common, f"{base}/daily-stream", f"{base}/glendale-archive"]
+        decoy_args = [*common, f"{base}/design-board"]
+        dual = None
+        if monitors:
+            try:
+                dual = select_dual_monitors(monitors)
+            except UnsupportedTopologyError:
+                dual = None
+        if dual is not None:
+            decoy_area = dual[0][2]
+            target_area = dual[1][2]
+            target = self.launch_on_monitor(
+                "Brave:target", "Brave", target_args, enumerate_windows, target_area, focus=True
+            )
+            decoy = self.launch_on_monitor(
+                "Brave:decoy", "Brave", decoy_args, enumerate_windows, decoy_area, focus=True
+            )
+        else:
+            target_profile = self.enter_context(
+                tempfile.TemporaryDirectory(dir=self.profile, ignore_cleanup_errors=True)
+            )
+            decoy_profile = self.enter_context(
+                tempfile.TemporaryDirectory(dir=self.profile, ignore_cleanup_errors=True)
+            )
+            target = self.launch(
+                "Brave",
+                [target_args[0], f"--user-data-dir={target_profile}", *target_args[1:]],
+                enumerate_windows,
+            )
+            self.windows["Brave:target"] = self.windows.pop("Brave")
+            decoy = self.launch(
+                "Brave",
+                [decoy_args[0], f"--user-data-dir={decoy_profile}", *decoy_args[1:]],
+                enumerate_windows,
+            )
+            self.windows["Brave:decoy"] = self.windows.pop("Brave")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            d_title = decoy.title().lower()
+            t_title = target.title().lower()
+            if "design board" in d_title and ("daily stream" in t_title or "glendale archive" in t_title):
+                break
+            time.sleep(0.15)
+        else:
+            raise RuntimeError(
+                f"tab_followup disposable pages did not finish loading "
+                f"(decoy={decoy.title()!r}, target={target.title()!r})"
+            )
+        # Ensure 'Daily Stream' is the active tab in target so 'Glendale Archives' is hidden.
+        if "daily stream" not in target.title().lower():
+            select_script = (
+                "Add-Type -AssemblyName UIAutomationClient; "
+                "$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$env:PIP_BENCH_HWND); "
+                "$cond = [System.Windows.Automation.PropertyCondition]::new("
+                "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
+                "[System.Windows.Automation.ControlType]::TabItem); "
+                "foreach ($t in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) { "
+                "if ($t.Current.Name -match 'Daily Stream') { "
+                "$t.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); break } }"
+            )
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", select_script],
+                creationflags=0x08000000, env={**os.environ, "PIP_BENCH_HWND": str(target.hwnd)},
+                timeout=8, capture_output=True, check=False, text=True,
+            )
+            time.sleep(0.25)
+        _focus_hwnd(decoy.hwnd)
+        time.sleep(0.2)
+        decoy.check()
+        return {"target": target, "decoy": decoy}
+
     def configure(self, env):
         env["FREEFALL_BENCH_WINDOWS"] = ",".join(
             f"{w.app}:{w.hwnd}:{w.pid}:{w.birth}" for w in self.windows.values()

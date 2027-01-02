@@ -111,19 +111,30 @@ _BROWSER_RE = re.compile(r"(?<![a-z])(?:brave|chrome|chromium|edge|firefox|safar
 
 _ACTION_RE = re.compile(
     r"\b(?:draw|write|type|click|press|fill|edit|create|make|add|erase|delete|read|"
-    r"highlight|drag|select|scroll|find|search|play|pause|book|reply|send|update|"
+    r"highlight|drag|select|scroll|find|search|play|pause|watch|book|reply|send|update|"
     r"rename|copy|paste|zoom|sketch|annotate|circle|box|arrow|line)\b",
     re.IGNORECASE,
 )
 _OPEN_RE = re.compile(r"\b(?:open|launch|start|create|new)\b", re.IGNORECASE)
+_PREDICATIVE_OPEN_RE = re.compile(r"\b(?:is|are|was|were|'s|still|already)\s+open\b", re.IGNORECASE)
 _LOOK_ONLY_RE = re.compile(
     r"^\s*(?:look at|take a look at|have a look at|show me|see|view|what'?s on|what is on|look)\b",
     re.IGNORECASE,
 )
 _OPEN_OR_SWITCH_RE = re.compile(
-    r"\b(?:open|launch|start|create|switch|focus|go to|bring up|bring forward|activate|move to)\b",
+    r"\b(?:open|launch|start|create|switch|focus|go to|bring up|bring forward|activate|move to|pull up)\b",
     re.IGNORECASE,
 )
+_BRAVE_MEM_SUFFIX_RE = re.compile(r"\s*-\s*Memory\s+usage\s*-\s*[\d.]+\s*[KMGT]?B\s*$", re.IGNORECASE)
+
+
+def clean_tab_title(title: str | None) -> str:
+    """Strip volatile browser memory-usage suffixes from UIA tab names."""
+    if not isinstance(title, str):
+        return ""
+    return _BRAVE_MEM_SUFFIX_RE.sub("", title).strip()
+
+
 _LEFT_EDGE_RE = re.compile(
     r"\b(?:on|at|in|to)\s+(?:the\s+|my\s+|our\s+)?"
     r"(left|right|center|centre|middle|main|primary|top|bottom)\b"
@@ -273,8 +284,10 @@ def parse_target_request(text: str) -> ParsedTargetRequest:
     app, site = _find_entities(text)
     qualifier = _parse_display_qualifier(text)
     is_look_only = bool(_LOOK_ONLY_RE.match(text))
-    is_open = bool(_OPEN_RE.search(text))
-    is_open_or_switch = bool(_OPEN_OR_SWITCH_RE.search(text))
+    # Predicative "it's open in Brave" describes state, not an imperative "open" command.
+    text_for_open = _PREDICATIVE_OPEN_RE.sub("", text)
+    is_open = bool(_OPEN_RE.search(text_for_open))
+    is_open_or_switch = bool(_OPEN_OR_SWITCH_RE.search(text_for_open))
     is_action_on_site = bool(site) and bool(_ACTION_RE.search(text)) and not is_open_or_switch
     return ParsedTargetRequest(
         display_qualifier=qualifier,
@@ -374,10 +387,42 @@ def _display_label(display: dict | None) -> str | None:
 # --------------------------------------------------------------------- matching
 
 
+def _norm_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _token_matches(title_tok: str, query_tok: str) -> bool:
+    if title_tok == query_tok:
+        return True
+    if len(query_tok) >= 3 and len(title_tok) >= 3:
+        if title_tok.rstrip("s") == query_tok.rstrip("s"):
+            return True
+        if title_tok.startswith(query_tok) and len(title_tok) - len(query_tok) <= 2:
+            return True
+    return False
+
+
 def _contains(text, term: str | None) -> bool:
     if not isinstance(text, str) or not term:
         return False
-    return term.lower() in text.lower()
+    low_text = clean_tab_title(text).lower()
+    low_term = clean_tab_title(term).lower().strip()
+    if not low_term:
+        return False
+    if low_term in low_text:
+        return True
+    q_tokens = _norm_tokens(low_term)
+    if not q_tokens:
+        return False
+    t_tokens = _norm_tokens(low_text)
+    if not t_tokens:
+        return False
+    # Handle Whisper word splits like "crash out" <-> "CRASHOUT".
+    q_compact = "".join(q_tokens)
+    t_compact = "".join(t_tokens)
+    if len(q_compact) >= 4 and q_compact in t_compact:
+        return True
+    return all(any(_token_matches(tt, qt) for tt in t_tokens) for qt in q_tokens)
 
 
 def _app_matches(window: dict, app: str) -> bool:
@@ -496,6 +541,11 @@ class Resolution:
     prompt: str | None = None
     candidates: list[dict] = field(default_factory=list)
     needs_tabs: bool = False
+    tab_title: str | None = None
+    tab_index: int | None = None
+    app: str | None = None
+    selected: bool = False
+    foreground: bool = False
 
 
 def _choice_phrase(items: list[str]) -> str:
@@ -583,6 +633,11 @@ def _resolve_single_window(
                 display_spatial=label,
                 window_id=window.get("window_id"),
                 tab_id=selected.get("tab_id"),
+                tab_title=clean_tab_title(selected.get("title")),
+                tab_index=selected.get("index"),
+                app=window.get("app"),
+                selected=True,
+                foreground=bool(window.get("foreground")),
             )
 
         matches = [tab for tab in tabs if _contains(tab.get("title"), site)]
@@ -594,6 +649,11 @@ def _resolve_single_window(
                 display_spatial=label,
                 window_id=window.get("window_id"),
                 tab_id=matches[0].get("tab_id"),
+                tab_title=clean_tab_title(matches[0].get("title")),
+                tab_index=matches[0].get("index"),
+                app=window.get("app"),
+                selected=bool(matches[0].get("selected")),
+                foreground=bool(window.get("foreground")),
             )
         if len(matches) >= 2:
             indexed = list(enumerate(matches))
@@ -639,6 +699,10 @@ def _resolve_single_window(
                 display_spatial=label,
                 window_id=window.get("window_id"),
                 tab_id=None,
+                tab_title=window.get("title"),
+                app=window.get("app"),
+                selected=True,
+                foreground=bool(window.get("foreground")),
             )
         if window.get("tabs_complete") is not True and (
             _is_browser_window(window) or _is_browser_app(app)

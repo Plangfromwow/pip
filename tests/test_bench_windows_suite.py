@@ -207,3 +207,91 @@ class MultiMonitorControls(unittest.TestCase):
             self.assertIsNone(suite.canvas_diff_fraction(root / "a.png", root / "d.png"))
             self.assertIsNone(suite.canvas_diff_fraction(root / "missing.png", root / "a.png"))
 
+
+class TabFollowupControls(unittest.TestCase):
+    STEPS = [
+        dict(
+            outcome="DONE",
+            elapsed_s=0.35,
+            foreground_hwnd=202,
+            says=["Yes, the Glendale Archives tab is visible (tab 1 in Brave on the right monitor). I haven't switched to it."],
+            target_title="Daily Stream - Brave",
+        ),
+        dict(
+            outcome="DONE",
+            elapsed_s=0.42,
+            foreground_hwnd=101,
+            says=["Switched to the Glendale Archives tab."],
+            target_title="Glendale Archives - Brave",
+        ),
+        dict(
+            outcome="DONE",
+            elapsed_s=2.8,
+            foreground_hwnd=101,
+            says=["Playing the video."],
+            target_title="Glendale Archives - Playing - Brave",
+        ),
+    ]
+    AFTER_TARGET = dict(title="Glendale Archives - Playing - Brave", tabs=["Glendale Archives - Playing", "Daily Stream"])
+    AFTER_DECOY = dict(title="Design Board - Brave", tabs=["Design Board"])
+    EVENTS = [
+        dict(type="target_resolve", query="Glendale Archive", status="resolved", tab_id="t1"),
+        dict(type="fast_drive_batch", verbs=["click"], lines=["click 640 420"], diff_fraction=0.14),
+        dict(type="run_done", status="done", elapsed_ms=2800),
+    ]
+
+    def check(self, **overrides):
+        vals = dict(
+            steps=[dict(s) for s in self.STEPS],
+            after_target=dict(self.AFTER_TARGET),
+            after_decoy=dict(self.AFTER_DECOY),
+            events=list(self.EVENTS),
+            target_hwnd=101,
+            decoy_hwnd=202,
+        )
+        vals.update(overrides)
+        return suite.tab_followup_pass(
+            vals["steps"],
+            vals["after_target"],
+            vals["after_decoy"],
+            vals["events"],
+            vals["target_hwnd"],
+            vals["decoy_hwnd"],
+        )
+
+    def test_clean_oracle_passes(self):
+        self.assertTrue(self.check())
+
+    def test_rejects_slow_lookup_or_contradictory_tts_or_unasked_switch(self):
+        # Slow 14s lookup
+        slow = [dict(s) for s in self.STEPS]
+        slow[0]["elapsed_s"] = 14.06
+        self.assertFalse(self.check(steps=slow))
+
+        # Contradictory double speech ("I don't see it" then "Yes...")
+        double_say = [dict(s) for s in self.STEPS]
+        double_say[0]["says"] = ["No, I don't see it.", "Yes, the Glendale Archives tab is visible."]
+        self.assertFalse(self.check(steps=double_say))
+
+        # Unasked window switch during read-only "Do you see..." query
+        switched = [dict(s) for s in self.STEPS]
+        switched[0]["foreground_hwnd"] = 101
+        self.assertFalse(self.check(steps=switched))
+
+    def test_rejects_search_fallback_or_unplayed_video_or_missing_observability(self):
+        # Step 2 typed a YouTube search instead of selecting the tab
+        searched = [dict(s) for s in self.STEPS]
+        searched[1]["target_title"] = "glendale archive - YouTube search - Brave"
+        self.assertFalse(self.check(steps=searched))
+
+        # Step 3 never clicked Play Video
+        self.assertFalse(self.check(after_target=dict(title="Glendale Archives - Brave", tabs=["Glendale Archives"])))
+
+        # Decoy window mutated
+        self.assertFalse(self.check(after_decoy=dict(title="Something Else - Brave", tabs=["Something Else"])))
+
+        # Missing rich JSONL observability (no lines / no diff_fraction / no run_done)
+        self.assertFalse(self.check(events=[dict(type="fast_drive_batch", verbs=["click"])]))
+        self.assertFalse(self.check(events=[dict(type="target_resolve"), dict(type="run_done", status="done")]))
+
+

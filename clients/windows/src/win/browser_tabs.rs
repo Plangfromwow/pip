@@ -257,6 +257,29 @@ fn automation() -> Result<(IUIAutomation, IUIAutomationTreeWalker)> {
     }
 }
 
+/// Strip volatile browser memory-usage suffixes (e.g. " - Memory usage - 438 MB")
+/// so tab identity checks stay stable while RAM usage ticks.
+pub(crate) fn clean_tab_title(title: &str) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let marker = " - memory usage - ";
+    if let Some(pos) = lower.rfind(marker) {
+        let tail = trimmed[pos + marker.len()..].trim();
+        let mut parts = tail.split_whitespace();
+        if let (Some(num), Some(unit), None) = (parts.next(), parts.next(), parts.next()) {
+            let num_ok = !num.is_empty()
+                && num.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && num.chars().any(|c| c.is_ascii_digit());
+            let unit_lower = unit.to_ascii_lowercase();
+            let unit_ok = matches!(unit_lower.as_str(), "b" | "kb" | "mb" | "gb" | "tb");
+            if num_ok && unit_ok {
+                return trimmed[..pos].trim_end().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Read only browser chrome. Verify the same ordered elements on a second walk.
 pub(crate) fn list_tabs(window_id: &str) -> std::result::Result<Vec<crate::topology::TabInfo>, String> {
     list(window_id).map_err(|_| "browser tab inventory incomplete".into())
@@ -277,16 +300,77 @@ fn list(window_id: &str) -> Result<Vec<crate::topology::TabInfo>> {
         let pattern = verified_pattern(&uia, a, b, None)?;
         // SAFETY: only property getters on verified chrome elements.
         unsafe {
+            let raw_title = b.item.CurrentName()?.to_string();
             tabs.push(crate::topology::TabInfo {
                 tab_id: format!("{window_id}:tab:{index}"),
                 index,
-                title: b.item.CurrentName()?.to_string(),
+                title: clean_tab_title(&raw_title),
                 selected: pattern.CurrentIsSelected()?.as_bool(),
             });
         }
     }
     if !live(raw) || Instant::now() >= deadline { return Err(Failure::Unverified); }
     Ok(tabs)
+}
+
+/// Select a specific tab by verified index and normalized title in one window.
+/// Unlike title-only matching, this works cleanly even when two tabs share the
+/// exact same title or when Brave updates its volatile memory-usage suffix.
+pub(crate) fn select_by_index(
+    hwnd: isize,
+    index: usize,
+    expected_title: &str,
+    is_live: impl Fn(isize) -> bool,
+) -> std::result::Result<(), String> {
+    select_indexed(hwnd, index, expected_title, &is_live).map_err(|_| "stale tab".into())
+}
+
+fn select_indexed(
+    hwnd: isize,
+    index: usize,
+    expected_title: &str,
+    is_live: &impl Fn(isize) -> bool,
+) -> Result<()> {
+    let expected_clean = clean_tab_title(expected_title);
+    if expected_clean.is_empty() {
+        return Err(Failure::Unverified);
+    }
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    // SAFETY: caller initialized COM on this thread; Select is the only mutating call.
+    unsafe {
+        let (uia, walker) = automation()?;
+        let scan = || discover(&uia, &walker, &[hwnd], None, is_live, deadline);
+        let first = scan()?;
+        let second = scan()?;
+        if first.len() != second.len() {
+            return Err(Failure::Unverified);
+        }
+        let a = first.get(index).ok_or(Failure::Unverified)?;
+        let b = second.get(index).ok_or(Failure::Unverified)?;
+        let pattern = verified_pattern(&uia, a, b, None)?;
+        let title_now = clean_tab_title(&b.item.CurrentName()?.to_string());
+        if title_now != expected_clean || !is_live(hwnd) || Instant::now() >= deadline {
+            return Err(Failure::Unverified);
+        }
+        if !pattern.CurrentIsSelected()?.as_bool() {
+            pattern.Select()?;
+        }
+        let after = scan()?;
+        if after.len() != second.len() {
+            return Err(Failure::Unverified);
+        }
+        let c = after.get(index).ok_or(Failure::Unverified)?;
+        let after_pattern = verified_pattern(&uia, b, c, None)?;
+        let after_title = clean_tab_title(&c.item.CurrentName()?.to_string());
+        if after_title != expected_clean
+            || !after_pattern.CurrentIsSelected()?.as_bool()
+            || !is_live(hwnd)
+            || Instant::now() >= deadline
+        {
+            return Err(Failure::Unverified);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn select_unique(
@@ -367,5 +451,17 @@ mod tests {
         for result in [select_unique(&[], "docs", |_| true), select_unique(&[1], "", |_| true)] {
             assert!(result.unwrap_err().starts_with("no matching spoken window"));
         }
+    }
+
+    #[test]
+    fn clean_tab_title_strips_volatile_memory_suffix_only() {
+        assert_eq!(
+            clean_tab_title("Glendale Archives - YouTube - Memory usage - 438 MB"),
+            "Glendale Archives - YouTube"
+        );
+        assert_eq!(clean_tab_title("Docs - Memory usage - 1.25 GB "), "Docs");
+        assert_eq!(clean_tab_title("Memory usage - 512 KB"), "Memory usage - 512 KB");
+        assert_eq!(clean_tab_title("Memory usage dashboard"), "Memory usage dashboard");
+        assert_eq!(clean_tab_title("Tab - Memory usage - high"), "Tab - Memory usage - high");
     }
 }

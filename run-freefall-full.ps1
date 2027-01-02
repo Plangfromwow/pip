@@ -180,16 +180,16 @@ if (-not $PSBoundParameters.ContainsKey("Provider") -and -not $Model -and (Has-O
 }
 if (-not $Model) {
     $Model = switch ($Provider) {
-        # anthropic/claude-haiku-5.5 is Freefall's #1 benchmarked OpenRouter vision planner
-        # (87% success, 100% safety, 3.4s median) — much sharper at multi-step GUI & drawing than budget flash.
-        "openrouter" { "anthropic/claude-haiku-5.5" }
+        # Start on google/gemini-3.8-flash for fast, general multi-step desktop vision,
+        # escalating to anthropic/claude-sonnet-5.6 when a turn stalls or needs deeper reasoning.
+        "openrouter" { "google/gemini-3.8-flash" }
         "gemini"     { "gemini-3.8-flash" }
         default      { "gemini-helium-low" }
     }
 }
 $ProviderSpec = "${Provider}:$Model"
 if (-not $env:FREEFALL_ESCALATE_MODEL) {
-    if ($Provider -eq "openrouter" -and $Model -eq "anthropic/claude-haiku-5.5") {
+    if ($Provider -eq "openrouter" -and $Model -ne "anthropic/claude-sonnet-5.6") {
         $env:FREEFALL_ESCALATE_MODEL = "openrouter:anthropic/claude-sonnet-5.6"
     }
 }

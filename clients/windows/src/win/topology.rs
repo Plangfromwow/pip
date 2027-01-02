@@ -257,7 +257,11 @@ impl Targets {
             );
         }
         self.windows.retain(|k, _| seen.contains(k));
-        self.tabs.retain(|k, _| seen_tabs.contains(k));
+        if include_tabs {
+            self.tabs.retain(|k, _| seen_tabs.contains(k));
+        } else {
+            self.tabs.retain(|_, (wid, _, _)| seen.contains(wid));
+        }
         let displays: Vec<_> = ms
             .iter()
             .map(|m| {

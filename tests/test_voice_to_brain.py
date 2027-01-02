@@ -836,13 +836,25 @@ class ClientCommandTests(unittest.TestCase):
             windows.assert_not_called()
 
     def test_backchannel_utterances_ignored_while_busy(self):
-        for phrase in ("oof", "nice", "oh cool", "looking good", "whoa!", "hmm", "sweet"):
+        for phrase in ("oof", "nice", "oh cool", "looking good", "whoa!", "hmm", "sweet", "perfect", "great"):
             self.assertTrue(vtb.is_backchannel_utterance(phrase), phrase)
+        # Confirmation-adjacent phrases are NOT suppressed when a choice/reply is pending.
+        for contextual in ("perfect", "great", "sounds good", "got it"):
+            self.assertFalse(vtb.is_backchannel_utterance(contextual, pending_reply=True), contextual)
         for real_cmd in (
             "stop",
+            "oh wait",
             "hey pip nice",
             "open brave and draw a house",
             "cancel",
             "yes",
         ):
             self.assertFalse(vtb.is_backchannel_utterance(real_cmd), real_cmd)
+
+    def test_repeated_stop_phrases_match_mid_task_cancel(self):
+        import pip_confirm as pc
+
+        for phrase in ("Just stop, stop, stop, stop.", "Stop it. Stop.", "please stop it"):
+            self.assertTrue(pc.is_mid_task_cancel(phrase), phrase)
+        self.assertFalse(pc.is_mid_task_cancel("stop"))
+        self.assertFalse(pc.is_mid_task_cancel("stop the music on YouTube"))

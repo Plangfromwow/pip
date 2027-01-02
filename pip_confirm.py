@@ -258,7 +258,15 @@ def is_mid_task_cancel(text: str) -> bool:
     stripped = _strip_wake_prefix(normalized)
     if not stripped or stripped in _QUIT_COMMANDS:
         return False
-    return stripped in _MID_TASK_CANCEL_EXACT
+    if stripped in _MID_TASK_CANCEL_EXACT:
+        return True
+    # Repeated stop/cancel utterances ("just stop stop stop", "stop it stop")
+    words = stripped.split()
+    if len(words) >= 2 and all(w in {"stop", "it", "that", "just", "please", "cancel"} for w in words) and (
+        "stop" in words or "cancel" in words
+    ):
+        return True
+    return False
 
 
 def parse_overlay_confirm(

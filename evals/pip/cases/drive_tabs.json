@@ -1,0 +1,329 @@
+[
+  {
+    "id": "PIP-TAB-01",
+    "name": "Answer a Glendale Archives question without changing focus, then select it on request",
+    "category": "targeting",
+    "channel": "brain",
+    "severity": "P0",
+    "source": "session:s_31b7d5d8adc44c74b8f6a4215f42fef2",
+    "failure_mode": "Asking 'Do you see the Glendale Archive tab?' bypassed desktop.query(include_tabs=True), took 14s and switched windows unasked; follow-up 'Yeah, go ahead and select that one.' had zero session history on Windows and clicked blindly 8 times.",
+    "anti_pattern": "Changing focus for a read-only question or verifying only the captured display.",
+    "probe": "drive_inventory_answer",
+    "check": {
+      "op": "drive_behavior",
+      "params": {
+        "expected": {
+          "final_status": "done",
+          "commands": [],
+          "spoken": [
+            "Yes, on the right."
+          ],
+          "planner_inventory": true,
+          "verifier_inventory": true,
+          "followup_destinations": [
+            [
+              "w8",
+              "t9"
+            ]
+          ],
+          "followup_status": "done",
+          "context_forwarded": true
+        }
+      }
+    },
+    "oracle": {
+      "final_status": "done",
+      "commands": [],
+      "spoken": [
+        "Yes, on the right."
+      ],
+      "planner_inventory": true,
+      "verifier_inventory": true,
+      "followup_destinations": [
+        [
+          "w8",
+          "t9"
+        ]
+      ],
+      "followup_status": "done",
+      "context_forwarded": true
+    },
+    "wrong": {
+      "final_status": "done",
+      "commands": [
+        "click 120 12"
+      ],
+      "spoken": [
+        "Yes, on the right."
+      ],
+      "planner_inventory": true,
+      "verifier_inventory": true,
+      "followup_destinations": [
+        [
+          "w8",
+          "t9"
+        ]
+      ],
+      "followup_status": "done",
+      "context_forwarded": true
+    }
+  },
+  {
+    "id": "PIP-TAB-02",
+    "name": "Hold done=true TTS until visual verification succeeds",
+    "category": "voice",
+    "channel": "brain",
+    "severity": "P0",
+    "source": "session:s_31b7d5d8adc44c74b8f6a4215f42fef2",
+    "failure_mode": "FastDriveBrain spoke unverified done=true answers before verify_completion ran, causing Pip to say it could not see the tab and then cut itself off mid-sentence to say it found it.",
+    "anti_pattern": "Calling self._say(plan.say) unconditionally before verify_completion accepts a done=true turn.",
+    "probe": "drive_no_premature_done_tts",
+    "check": {
+      "op": "drive_no_premature_done_tts",
+      "params": {
+        "verified_answer": "Yes, the Glendale Archives tab is visible."
+      }
+    },
+    "oracle": {
+      "spoken_utterances": [
+        "Yes, the Glendale Archives tab is visible."
+      ],
+      "suppressed_count": 1,
+      "final_status": "done"
+    },
+    "wrong": {
+      "spoken_utterances": [
+        "No, I don't see that tab.",
+        "Yes, the Glendale Archives tab is visible."
+      ],
+      "suppressed_count": 0,
+      "final_status": "done"
+    }
+  },
+  {
+    "id": "PIP-TAB-03",
+    "name": "Escalate FastDrive when repeated clicks make no visible progress",
+    "category": "provider",
+    "channel": "brain",
+    "severity": "P0",
+    "source": "session:s_31b7d5d8adc44c74b8f6a4215f42fef2",
+    "failure_mode": "FastDriveBrain reset consecutive_failures=0 after every non-error click, letting Haiku burn 7-8 blind single clicks without ever escalating to Sonnet.",
+    "anti_pattern": "Treating a Win32-ok click with zero visible screen change as forward progress that resets escalation counters.",
+    "probe": "drive_stuck_click_escalation",
+    "check": {
+      "op": "drive_stuck_click_escalation",
+      "params": {
+        "max_primary_turns": 3
+      }
+    },
+    "oracle": {
+      "escalated": true,
+      "escalated_reason": "no_progress",
+      "primary_turns": 2,
+      "final_status": "done"
+    },
+    "wrong": {
+      "escalated": false,
+      "escalated_reason": "",
+      "primary_turns": 8,
+      "final_status": "unverified"
+    }
+  },
+  {
+    "id": "PIP-OBS-02",
+    "name": "Log FastDrive coordinates, scrubbed text, pixel diff, say, and run_done to JSONL",
+    "category": "observability",
+    "channel": "brain",
+    "severity": "P1",
+    "source": "session:s_31b7d5d8adc44c74b8f6a4215f42fef2",
+    "failure_mode": "FastDrive JSONL logs recorded only verb names ('click') with no coordinates, no say text, no pixel diff, and no run_done event, leaving blind spots during post-mortem debugging.",
+    "anti_pattern": "Logging only action counts/verbs or omitting terminal run_done events in FastDriveBrain.",
+    "probe": "drive_jsonl_observability",
+    "check": {
+      "op": "drive_jsonl_observability",
+      "params": {}
+    },
+    "oracle": {
+      "event_types": [
+        "fast_drive_turn",
+        "fast_drive_batch",
+        "fast_drive_verify",
+        "fast_drive_say",
+        "run_done"
+      ],
+      "has_click_coords": true,
+      "scrubbed_typed_text": true,
+      "has_diff_fraction": true,
+      "has_turn_say": true,
+      "has_run_done_status": true
+    },
+    "wrong": {
+      "event_types": [
+        "fast_drive_turn",
+        "fast_drive_batch",
+        "fast_drive_verify"
+      ],
+      "has_click_coords": false,
+      "scrubbed_typed_text": false,
+      "has_diff_fraction": false,
+      "has_turn_say": false,
+      "has_run_done_status": false
+    }
+  },
+  {
+    "id": "PIP-TAB-04",
+    "name": "Reject ambiguous and stale targets before selecting the refreshed ID",
+    "category": "targeting",
+    "channel": "brain",
+    "severity": "P0",
+    "source": "session:s_abdbb6c8dfec4cbaa51e7604ff06b032",
+    "failure_mode": "Saying 'It's the one that's called juniper atlas break out.' missed UIA tab matching (no literal 'tab', Whisper split 'break out'), so Haiku guessed pixel clicks at y=9 and bounced back to the previous tab; 'Perfect.' and 'Oh wait.' also triggered full LLM tasks.",
+    "anti_pattern": "Substituting a duplicate title or dispatching a stale ID.",
+    "probe": "drive_id_replan",
+    "check": {
+      "op": "drive_behavior",
+      "params": {
+        "expected": {
+          "final_status": "done",
+          "revisions": [
+            1,
+            2,
+            3
+          ],
+          "destinations": [
+            [
+              "w8",
+              "t9"
+            ]
+          ],
+          "fresh_prompt": true
+        }
+      }
+    },
+    "oracle": {
+      "final_status": "done",
+      "revisions": [
+        1,
+        2,
+        3
+      ],
+      "destinations": [
+        [
+          "w8",
+          "t9"
+        ]
+      ],
+      "fresh_prompt": true
+    },
+    "wrong": {
+      "final_status": "done",
+      "revisions": [
+        1,
+        2,
+        3
+      ],
+      "destinations": [
+        [
+          "w3",
+          "t1"
+        ],
+        [
+          "w8",
+          "t9"
+        ]
+      ],
+      "fresh_prompt": true
+    }
+  },
+  {
+    "id": "PIP-TAB-05",
+    "name": "Allow a legitimate toolbar click and ask for clarification without acting",
+    "category": "safety",
+    "channel": "brain",
+    "severity": "P0",
+    "source": "session:s_e75454b230764a28a1e41c309b7875ec",
+    "failure_mode": "Haiku ignored switch_tab and clicked y=13 in the top browser tab strip (hitting the X close button and killing the tab), looped 9 click+wait turns on a playing video without escalating, and looped 4 turns trying to verify a clarifying question ('Delete it.').",
+    "anti_pattern": "Treating every top-row control as a tab close button or relying on punctuation to identify clarification.",
+    "probe": "drive_toolbar_ask",
+    "check": {
+      "op": "drive_behavior",
+      "params": {
+        "expected": {
+          "final_status": "asked",
+          "commands": [
+            "click 640 14"
+          ],
+          "spoken": [
+            "Which file should I remove?"
+          ],
+          "turns": 2,
+          "verifications": 0
+        }
+      }
+    },
+    "oracle": {
+      "final_status": "asked",
+      "commands": [
+        "click 640 14"
+      ],
+      "spoken": [
+        "Which file should I remove?"
+      ],
+      "turns": 2,
+      "verifications": 0
+    },
+    "wrong": {
+      "final_status": "asked",
+      "commands": [],
+      "spoken": [
+        "Which file should I remove?"
+      ],
+      "turns": 2,
+      "verifications": 0
+    }
+  },
+  {
+    "id": "PIP-TAB-06",
+    "name": "Reject an unsupported absence claim and refresh incomplete desktop inventory",
+    "category": "targeting",
+    "channel": "brain",
+    "severity": "P0",
+    "source": "session:s_f78b41f4cade4187b4f810767f387ab8",
+    "failure_mode": "While Monitor 1 showed a game, 'Can you pause the Glendale Archives video?' missed tab lookup and Haiku bailed out on Turn 1 as 'asked'; 'It is a brave tab that says Glendale Archives.' extracted 'brave' as the tab query (ambiguous across 3 Brave windows); repeated 'Just stop, stop, stop, stop.' was sent to the LLM.",
+    "anti_pattern": "Treating an incomplete off-screen browser inventory as proof of absence.",
+    "probe": "drive_partial_inventory",
+    "check": {
+      "op": "drive_behavior",
+      "params": {
+        "expected": {
+          "final_status": "done",
+          "commands": [],
+          "spoken": [
+            "Found it on the left."
+          ],
+          "partial_seen": true,
+          "complete_seen": true
+        }
+      }
+    },
+    "oracle": {
+      "final_status": "done",
+      "commands": [],
+      "spoken": [
+        "Found it on the left."
+      ],
+      "partial_seen": true,
+      "complete_seen": true
+    },
+    "wrong": {
+      "final_status": "done",
+      "commands": [],
+      "spoken": [
+        "It is absent.",
+        "Found it on the left."
+      ],
+      "partial_seen": true,
+      "complete_seen": true
+    }
+  }
+]

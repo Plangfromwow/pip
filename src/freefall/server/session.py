@@ -672,6 +672,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self._memory_cleared = False
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.typed_tasks = set()  # task ids whose text came from the text box (grounding)
         self.routines = {}  # supplied by this client only, never read from another session
@@ -1421,6 +1422,7 @@ class Session:
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
                 self.memory = text.strip()
+                self._memory_cleared = not bool(self.memory)
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
                 # The app syncs memory only after it accepted session.created's
@@ -1698,20 +1700,34 @@ class Session:
             )
         return b
 
+    def _keep_session_history(self) -> bool:
+        """Keep in-session follow-up history when Memory is on, or in Windows
+        FastDrive sessions (which have no macOS memory.set sync)."""
+        if self.memory:
+            return True
+        return (
+            not self._memory_cleared
+            and self.mode == "drive"
+            and not self.local
+            and not self.private_capture
+            and os.environ.get("FREEFALL_FAST_DRIVE") == "1"
+        )
+
     @property
     def history(self):
         """(request, result, from_user) of earlier tasks that still count:
-        none with Memory off, none from another mode, none older than
-        HISTORY_TTL_S. Whatever no longer counts is dropped for good."""
+        none with Memory off (except active FastDrive sessions), none from
+        another mode, none older than HISTORY_TTL_S. Whatever no longer counts
+        is dropped for good."""
         now = self.clock.now()
-        if not self.memory:
+        if not self._keep_session_history():
             self._history.clear()
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
     def remember(self, t, outcome):
-        """Keep a finished acting task for follow-ups, only while Memory is on."""
-        if not self.memory:
+        """Keep a finished acting task for follow-ups while session history is active."""
+        if not self._keep_session_history():
             self._history.clear()
             return
         _ = self.history  # expire first
@@ -1814,6 +1830,21 @@ class Session:
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             say_fn=lambda text: self.emit("say", text=text[:300]),
             stopping=lambda: self.stopping or self.closing or self.guard_tripped(),
+            desktop_snapshot_fn=(
+                self._desktop_snapshot
+                if "desktop.targets.v1" in self.capabilities and not self.private_capture
+                else None
+            ),
+            resolve_destination_fn=(
+                self._resolve_destination
+                if "desktop.targets.v1" in self.capabilities and not self.private_capture
+                else None
+            ),
+            resolve_tab_fn=(
+                self._resolve_tab_destination
+                if "desktop.targets.v1" in self.capabilities and not self.private_capture
+                else None
+            ),
         )
         if self.memory:
             hint = memory_hint(self.memory)
@@ -1821,6 +1852,7 @@ class Session:
         if earlier := self.history:
             hint = history_hint(earlier)
             b.private_hints.append(hint)
+            b.verify_context = hint
         return b
 
     async def start(
@@ -1873,10 +1905,25 @@ class Session:
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
         parsed = None
-        if (routine is None and (mode or self.mode) == "drive" and not self.private_capture
-                and "desktop.targets.v1" in self.capabilities
-                and targeting.needs_target_query(text, monitor_count=len(self.displays))):
-            parsed = targeting.parse_target_request(text)
+        if (
+            routine is None
+            and (mode or self.mode) == "drive"
+            and not self.private_capture
+            and "desktop.targets.v1" in self.capabilities
+            and targeting.needs_target_query(text, monitor_count=len(self.displays))
+        ):
+            candidate = targeting.parse_target_request(text)
+            fast_drive_on = not self.local and os.environ.get("FREEFALL_FAST_DRIVE") == "1"
+            # In FastDrive, the planner receives full cross-monitor desktop inventory and
+            # ID-based window/tab tools; restrict deterministic pre-routing to explicit
+            # monitor qualifiers or unambiguous destination-only commands so incidental
+            # app/site mentions stay planner context.
+            if (
+                not fast_drive_on
+                or candidate.display_qualifier is not None
+                or self._target_only(candidate)
+            ):
+                parsed = candidate
         direct = parsed is not None and self._target_only(parsed)
         if parsed is None and routine is None and key is None and provider is None:
             # Browser shortcuts need the app input goes to: the target, else
@@ -2219,21 +2266,209 @@ class Session:
     def _target_only(parsed):
         return (parsed.is_look_only or parsed.is_open_or_switch) and not targeting._ACTION_RE.search(parsed.cleaned_task)
 
+    def _log_target_resolve(self, **fields):
+        if self.telemetry:
+            try:
+                self.telemetry.event("target_resolve", **fields)
+            except Exception:
+                pass
+
+    async def _query_desktop(self, *, include_tabs: bool):
+        qid = uuid.uuid4().hex
+        snapshot = await self.request(
+            ("desktop", qid), "desktop.query", 5, query_id=qid, include_tabs=include_tabs
+        )
+        if not snapshot or any(type(snapshot.get(k)) is not int for k in ("layout_epoch", "revision")):
+            raise ValueError("I couldn't check the desktop.")
+        return snapshot
+
+    async def _desktop_snapshot(self) -> dict:
+        """Query the live desktop inventory (all displays, windows, and browser tabs)."""
+        return await self._query_desktop(include_tabs=True)
+
+    async def _resolve_destination(self, req: dict, snapshot: dict | None = None) -> dict:
+        """Resolve a FastDrive destination request strictly against the shown snapshot.
+
+        Never silently substitutes another window or tab when an ID is stale or unknown;
+        raises ValueError so FastDrive refreshes its snapshot and replans cleanly.
+        """
+        if not isinstance(req, dict):
+            raise ValueError("Invalid destination request.")
+        op = str(req.get("op") or "").strip().lower()
+        started = self.clock.now()
+        snap = snapshot
+        if snap is None or any(type(snap.get(k)) is not int for k in ("layout_epoch", "revision")):
+            snap = await self._query_desktop(include_tabs=True)
+        displays = [d for d in (snap.get("displays") or []) if isinstance(d, dict)]
+        windows = [w for w in (snap.get("windows") or []) if isinstance(w, dict)]
+
+        def pack_window(win: dict, tab: dict | None = None) -> dict:
+            disp_id = win.get("display_id")
+            wid = win.get("window_id")
+            if disp_id is None or wid is None:
+                raise ValueError("Desktop snapshot is missing window display metadata.")
+            dest = {
+                "op": "focus_window",
+                "display": disp_id,
+                "window_id": wid,
+                "layout_epoch": snap["layout_epoch"],
+                "revision": snap["revision"],
+            }
+            if tab is not None and tab.get("tab_id") is not None:
+                dest["tab_id"] = tab["tab_id"]
+            return dest
+
+        def log_res(*, query: str, status: str, res_op: str, dest: dict | None = None, candidates: int = 0):
+            disp_obj = targeting._find_display(displays, (dest or {}).get("display"))
+            self._log_target_resolve(
+                query=query[:120],
+                include_tabs=True,
+                status=status,
+                op=res_op,
+                display_id=(dest or {}).get("display"),
+                display_spatial=targeting._display_label(disp_obj),
+                window_id=(dest or {}).get("window_id"),
+                tab_id=(dest or {}).get("tab_id"),
+                candidates=candidates,
+                elapsed_ms=round((self.clock.now() - started) * 1000),
+            )
+
+        if op == "focus_window":
+            req_wid = req.get("window_id")
+            req_tid = req.get("tab_id")
+            if req_wid is None or not str(req_wid).strip():
+                raise ValueError("focus_window requires a window_id from the desktop inventory.")
+            win = next((w for w in windows if str(w.get("window_id")) == str(req_wid)), None)
+            if win is None:
+                log_res(query=f"window_id={req_wid}", status="stale_id", res_op="focus_window")
+                raise ValueError(f"Stale or unknown window_id {req_wid!r}; refresh desktop state and retry.")
+            chosen_tab = None
+            if req_tid is not None and str(req_tid).strip():
+                tabs = [t for t in (win.get("tabs") or []) if isinstance(t, dict)]
+                chosen_tab = next((t for t in tabs if str(t.get("tab_id")) == str(req_tid)), None)
+                if chosen_tab is None:
+                    log_res(query=f"window_id={req_wid},tab_id={req_tid}", status="stale_id", res_op="focus_window")
+                    raise ValueError(
+                        f"Stale or unknown tab_id {req_tid!r} in window {req_wid!r}; refresh desktop state and retry."
+                    )
+            dest = pack_window(win, chosen_tab)
+            log_res(query=f"window_id={req_wid}", status="resolved", res_op="focus_window", dest=dest, candidates=1)
+            return dest
+
+        if op == "switch_tab":
+            req_wid = req.get("window_id")
+            req_tid = req.get("tab_id")
+            req_title = str(req.get("title") or "").strip()
+            scoped_windows = windows
+            if req_wid is not None and str(req_wid).strip():
+                scoped_windows = [w for w in windows if str(w.get("window_id")) == str(req_wid)]
+                if not scoped_windows:
+                    log_res(query=f"window_id={req_wid}", status="stale_id", res_op="switch_tab")
+                    raise ValueError(f"Stale or unknown window_id {req_wid!r}; refresh desktop state and retry.")
+
+            if req_tid is not None and str(req_tid).strip():
+                hits = []
+                for w in scoped_windows:
+                    for t in w.get("tabs") or []:
+                        if isinstance(t, dict) and str(t.get("tab_id")) == str(req_tid):
+                            hits.append((w, t))
+                if len(hits) == 1:
+                    dest = pack_window(*hits[0])
+                    log_res(query=f"tab_id={req_tid}", status="resolved", res_op="switch_tab", dest=dest, candidates=1)
+                    return dest
+                if len(hits) > 1:
+                    log_res(query=f"tab_id={req_tid}", status="ambiguous", res_op="switch_tab", candidates=len(hits))
+                    raise ValueError(f"Multiple windows matched tab_id {req_tid!r}; include window_id.")
+                log_res(query=f"tab_id={req_tid}", status="stale_id", res_op="switch_tab")
+                raise ValueError(f"Stale or unknown tab_id {req_tid!r}; refresh desktop state and retry.")
+
+            if not req_title:
+                raise ValueError("switch_tab requires tab_id (preferred) or title.")
+
+            matches = []
+            all_tabs = []
+            for w in scoped_windows:
+                wid = w.get("window_id")
+                for t in w.get("tabs") or []:
+                    if not isinstance(t, dict):
+                        continue
+                    clean = targeting.clean_tab_title(t.get("title"))
+                    if clean:
+                        all_tabs.append(f"{wid}/{t.get('tab_id')}: {clean[:60]}")
+                    if targeting._contains(t.get("title"), req_title):
+                        matches.append((w, t))
+            if len(matches) == 1:
+                dest = pack_window(*matches[0])
+                log_res(query=req_title, status="resolved", res_op="switch_tab", dest=dest, candidates=1)
+                return dest
+            if len(matches) > 1:
+                names = "; ".join(
+                    f"{w.get('window_id')}/{t.get('tab_id')}: {targeting.clean_tab_title(t.get('title'))[:60]}"
+                    for w, t in matches[:6]
+                )
+                log_res(query=req_title, status="ambiguous", res_op="switch_tab", candidates=len(matches))
+                raise ValueError(
+                    f"Multiple tabs matched {req_title!r}: {names}. Specify window_id and tab_id."
+                )
+            log_res(query=req_title, status="not_found", res_op="switch_tab")
+            listing = f" Open tabs: {'; '.join(all_tabs[:10])}." if all_tabs else ""
+            raise ValueError(f"No open browser tab matched {req_title!r}.{listing}")
+
+        if op in ("switch_display", "open"):
+            disp_q = req.get("display")
+            disp = targeting.resolve_display(displays, disp_q)
+            if disp is None or disp.get("id") is None:
+                log_res(query=str(disp_q or ""), status="display_not_found", res_op=op)
+                raise ValueError(f"Unknown display {disp_q!r}.")
+            dest = {
+                "op": op,
+                "display": disp["id"],
+                "layout_epoch": snap["layout_epoch"],
+                "revision": snap["revision"],
+            }
+            if op == "open":
+                target = str(req.get("target") or "").strip()
+                if not target:
+                    raise ValueError("open with display requires a target.")
+                dest["target"] = target[:200]
+            log_res(query=str(disp_q), status="resolved", res_op=op, dest=dest, candidates=1)
+            return dest
+
+        raise ValueError(f"Unsupported destination op {op!r}.")
+
+    async def _resolve_tab_destination(self, title: str) -> dict:
+        """Backward-compatible wrapper resolving switch_tab by title."""
+        return await self._resolve_destination({"op": "switch_tab", "title": title}, None)
+
     async def _destination(self, parsed):
+        started = self.clock.now()
+        include_tabs_used = False
+        query = parsed.site or parsed.app or str(parsed.display_qualifier or "")
+        snapshot = None
         for include_tabs in (False, True):
-            qid = uuid.uuid4().hex
-            snapshot = await self.request(("desktop", qid), "desktop.query", 5,
-                                          query_id=qid, include_tabs=include_tabs)
-            if not snapshot or any(type(snapshot.get(k)) is not int for k in ("layout_epoch", "revision")):
-                raise ValueError("I couldn't check the desktop.")
+            include_tabs_used = include_tabs
+            snapshot = await self._query_desktop(include_tabs=include_tabs)
             match = targeting.resolve_target(snapshot, parsed)
             if not match.needs_tabs:
                 break
+        self._log_target_resolve(
+            query=query,
+            include_tabs=include_tabs_used,
+            status=match.status,
+            op=match.op,
+            display_id=match.display_id,
+            display_spatial=match.display_spatial,
+            window_id=match.window_id,
+            tab_id=match.tab_id,
+            candidates=len(match.candidates),
+            elapsed_ms=round((self.clock.now() - started) * 1000),
+        )
         if match.status == "display_not_found":
             raise ValueError(f"I don't see a {parsed.display_qualifier} monitor.")
         dest = dict(op=match.op, display=match.display_id, window_id=match.window_id, tab_id=match.tab_id,
                     layout_epoch=snapshot["layout_epoch"], revision=snapshot["revision"])
         label = match.display_spatial
+        chosen_title = match.tab_title or parsed.site or parsed.app
         if match.status == "ambiguous":
             rid = uuid.uuid4().hex
             pending = self.pending_target = targeting.PendingTarget(
@@ -2249,6 +2484,7 @@ class Session:
             if not choice:
                 raise ValueError("I couldn't tell which one you meant.")
             label = choice.get("display_spatial")
+            chosen_title = choice.get("title") or chosen_title
             dest.update(op="focus_window", display=choice["display_id"],
                         window_id=choice["window_id"], tab_id=choice.get("tab_id"))
         elif match.status == "not_found":
@@ -2260,13 +2496,13 @@ class Session:
             if parsed.is_open and target and (not parsed.site or self._target_only(parsed)):
                 display = match.display_id if match.display_id is not None else snapshot.get("capture_display")
                 dest.update(op="open", target=target, display=display)
-            elif parsed.display_qualifier is None and not parsed.is_action_on_site:
-                return None, None
+            elif parsed.display_qualifier is None and not parsed.is_action_on_site and not self._target_only(parsed):
+                return None, None, None, snapshot if include_tabs_used else None
             else:
                 raise ValueError(f"I couldn't find {parsed.site or parsed.app or 'that window'} on that screen.")
         if dest["display"] is None or (dest["op"] == "focus_window" and not dest["window_id"]):
             raise ValueError("I couldn't identify the requested window.")
-        return {k: v for k, v in dest.items() if v is not None}, label
+        return {k: v for k, v in dest.items() if v is not None}, label, chosen_title, snapshot if include_tabs_used else None
 
     async def _run_targeted(self, b, text, parsed):
         from ..brain.loop import RunResult
@@ -2274,10 +2510,12 @@ class Session:
 
         self.active_destination = None
         try:
-            dest, label = await self._destination(parsed)
+            dest, label, chosen_title, tab_snapshot = await self._destination(parsed)
             if dest is None:
                 if self._target_only(parsed):
                     raise ValueError("I couldn't find that window.")
+                if tab_snapshot is not None and hasattr(b, "initial_snapshot"):
+                    b.initial_snapshot = tab_snapshot
                 return await b.run(text)
             frame = self.ring.newest() or await self.ring.wait_first(5)
             if frame is None:
@@ -2292,13 +2530,18 @@ class Session:
             active = self.active_destination = {k: obs.get(k) for k in (
                 "display", "window_id", "tab_id", "layout_epoch", "target_epoch")}
             if self._target_only(parsed):
-                return RunResult("done", summary="Switched to the requested destination.", commands=1)
+                summary = (
+                    f"Switched to {chosen_title}."
+                    if chosen_title and dest.get("tab_id")
+                    else "Switched to the requested destination."
+                )
+                return RunResult("done", summary=summary, commands=1, verified_p=1.0)
             b.active_destination = active
             b.expected_layout_epoch = active["layout_epoch"]
             b.expected_target_epoch = active["target_epoch"]
             b.private_hints.append(
-                f"The requested target ({parsed.site or parsed.app or 'screen'}) is already focused on "
-                f"the {label or active['display']} monitor. Do not navigate away or switch monitors.")
+                f"The requested target ({chosen_title or parsed.site or parsed.app or 'screen'}) is already focused on "
+                f"the {label or active['display']} monitor.")
             if not await self.ring.wait_for(lambda f: f.seq > frame.seq and self.frame_hold(f) is None and all(
                     f.meta.get(k) == active[k] for k in ("layout_epoch", "target_epoch")), 5):
                 raise ValueError("I couldn't verify a fresh view of that screen.")
@@ -2314,7 +2557,11 @@ class Session:
         verified_input_id = None
         try:
             if not logged:
-                self._log_task_start(t.id)
+                newest = self.ring.newest()
+                start_fields: dict[str, object] = {"task": t.title[:300]}
+                if newest is not None and newest.meta.get("display") is not None:
+                    start_fields["display"] = newest.meta.get("display")
+                self._log_task_start(t.id, **start_fields)
             await self.publish_tasks()
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds) as deadline:
@@ -2323,8 +2570,11 @@ class Session:
                 self.planning = b
                 try:
                     if routine is None:
-                        result = (await self._run_targeted(b, t.title, parsed) if parsed
-                                  else await b.run(t.title))
+                        result = (
+                            await self._run_targeted(b, t.title, parsed)
+                            if parsed
+                            else await b.run(t.title)
+                        )
                     else:
                         result = await routines.replay(b, routine)
                         if result is None:

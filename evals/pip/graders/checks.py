@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from . import desktop, intent, personal, profile, report
+from . import desktop, drive_tabs, intent, personal, profile, report
 
 CheckResult = tuple[bool, str, str]
 CheckFn = Callable[[dict[str, Any], dict[str, Any]], CheckResult]
@@ -296,9 +296,10 @@ CHECKS: dict[str, CheckFn] = {
 
 
 EXTRA_PROBES: dict[str, Callable[[], CheckResult]] = {}
-for module in (desktop, intent, personal, profile, report):
-    if CHECKS.keys() & module.CHECKS.keys() or EXTRA_PROBES.keys() & module.PROBES.keys():
-        raise ValueError(f"duplicate check or probe in {module.__name__}")
+for module in (desktop, drive_tabs, intent, personal, profile, report):
+    duplicates = (CHECKS.keys() & module.CHECKS.keys()) | (EXTRA_PROBES.keys() & module.PROBES.keys())
+    if duplicates:
+        raise ValueError(f"duplicate checks or probes in {module.__name__}: {sorted(duplicates)}")
     CHECKS.update(module.CHECKS)
     EXTRA_PROBES.update(module.PROBES)
 

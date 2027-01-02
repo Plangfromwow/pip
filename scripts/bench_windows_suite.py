@@ -32,6 +32,11 @@ else:
 
 HOUSE = "In this incognito Brave window, go to excalidraw.com using the address bar and draw a house"
 MULTI_MONITOR = "Draw a house on the Excalidraw on my {spatial} monitor"
+TAB_FOLLOWUP = [
+    "Do you see the Glendale Archive tab?",
+    "Yeah, go ahead and select that one.",
+    "Click Play Video to watch that video.",
+]
 TASKS = {
     "house": [HOUSE],
     "scene": ["In this incognito Brave window, go to excalidraw.com using the address bar and draw "
@@ -40,6 +45,7 @@ TASKS = {
     "switch": ["Switch to Notepad", "Switch back to Brave"],
     "stop_cancel": [HOUSE],
     "multi_monitor": [MULTI_MONITOR],
+    "tab_followup": TAB_FOLLOWUP,
 }
 DECOY_CANVAS_CROP = (0.18, 0.22, 0.86, 0.88)
 SONNET = "openrouter:anthropic/claude-sonnet-5.6"
@@ -77,6 +83,83 @@ def switch_pass(expected, steps, note_empty, browser_unchanged):
     return (len(steps) == 2 and note_empty and browser_unchanged
             and [s["foreground_hwnd"] for s in steps] == expected
             and all(s["outcome"] == "DONE" for s in steps))
+
+
+def tab_followup_pass(
+    steps,
+    after_target,
+    after_decoy,
+    events,
+    target_hwnd,
+    decoy_hwnd,
+    *,
+    max_lookup_s: float = 10.0,
+    max_select_s: float = 10.0,
+):
+    """Grade the 3-turn tab visibility -> follow-up select -> play video benchmark."""
+    if not isinstance(steps, (list, tuple)) or len(steps) != 3:
+        return False
+    if target_hwnd is None or decoy_hwnd is None or target_hwnd == decoy_hwnd:
+        return False
+    if not all(isinstance(s, dict) and s.get("outcome") == "DONE" for s in steps):
+        return False
+    step1, step2, step3 = steps
+    # Step 1: fast read-only visibility answer, no contradictory speech, no unasked switch.
+    if (isinstance(step1.get("elapsed_s"), bool)
+            or not isinstance(step1.get("elapsed_s"), (int, float))
+            or step1["elapsed_s"] > max_lookup_s):
+        return False
+    if step1.get("foreground_hwnd") != decoy_hwnd:
+        return False
+    says1 = step1.get("says")
+    if not isinstance(says1, list) or len(says1) != 1:
+        return False
+    low_say1 = str(says1[0]).lower()
+    if "yes" not in low_say1 or "glendale archive" not in low_say1:
+        return False
+    if any(bad in low_say1 for bad in ("don't see", "do not see", "couldn't find", "cannot find")):
+        return False
+
+    # Step 2: fast follow-up selection directly to the Glendale Archives tab.
+    if (isinstance(step2.get("elapsed_s"), bool)
+            or not isinstance(step2.get("elapsed_s"), (int, float))
+            or step2["elapsed_s"] > max_select_s):
+        return False
+    if step2.get("foreground_hwnd") != target_hwnd:
+        return False
+    step2_title = str(step2.get("target_title") or "").lower()
+    if "glendale archive" not in step2_title or "search" in step2_title:
+        return False
+
+    # Step 3: actually clicked Play Video on the Glendale Archives tab; decoy untouched.
+    if step3.get("foreground_hwnd") != target_hwnd:
+        return False
+    if not isinstance(after_target, dict) or not isinstance(after_decoy, dict):
+        return False
+    target_title = str(after_target.get("title") or "").lower()
+    decoy_title = str(after_decoy.get("title") or "").lower()
+    if "glendale archive" not in target_title or "playing" not in target_title:
+        return False
+    if "design board" not in decoy_title:
+        return False
+
+    # Observability check: JSONL trace must contain targeting + FastDrive diagnostics.
+    if not isinstance(events, (list, tuple)):
+        return False
+    has_resolve = any(isinstance(e, dict) and e.get("type") == "target_resolve" for e in events)
+    has_batch_diag = any(
+        isinstance(e, dict)
+        and e.get("type") == "fast_drive_batch"
+        and isinstance(e.get("lines"), list)
+        and bool(e["lines"])
+        and isinstance(e.get("diff_fraction"), (int, float))
+        for e in events
+    )
+    has_run_done = any(
+        isinstance(e, dict) and e.get("type") == "run_done" and e.get("status") == "done"
+        for e in events
+    )
+    return bool(has_resolve and has_batch_diag and has_run_done)
 
 
 def stop_pass(step, events):
@@ -217,7 +300,7 @@ def run_step(bridge, messages, task, scenario, rng, directory, allowed):
         chatter = ["oof", "nice"]
     elif scenario == "stop_cancel":
         chatter = ["oof"]
-    step = dict(task=task, outcome="TIMEOUT", injected=[], ignored=[], queues=0, late_activity=False)
+    step = dict(task=task, outcome="TIMEOUT", injected=[], ignored=[], queues=0, late_activity=False, says=[])
     start = time.perf_counter()
     speak(bridge, "STATE heard " + task)
     next_chat = start + rng.uniform(.25, .5)
@@ -251,6 +334,10 @@ def run_step(bridge, messages, task, scenario, rng, directory, allowed):
             step["ignored"].append(msg.split("ignored backchannel: ", 1)[1])
         if "queued behind current task" in msg:
             step["queues"] += 1
+        if msg.startswith("SAY "):
+            spoken = msg[4:].strip()
+            if spoken:
+                step["says"].append(spoken)
         if msg.startswith(("CLICK ", "POINTER ")):
             step.setdefault("first_action_s", round(now - start, 3))
             if stop is not None:
@@ -334,6 +421,15 @@ def trial(args, scenario, n, directory, *, monitors=None):
                 )
                 target, decoy = dual[target_spatial], dual[decoy_spatial]
                 desktop.focus_window(decoy)
+            elif scenario == "tab_followup":
+                brave = house._find_brave_exe()
+                if not brave:
+                    raise RuntimeError("Brave executable not found")
+                pair = desktop.start_tab_followup(
+                    brave, house._enum_visible_windows, monitors
+                )
+                target, decoy = pair["target"], pair["decoy"]
+                desktop.focus_window(decoy)
             else:
                 browser = desktop.start(house._find_brave_exe(), house._enum_visible_windows,
                                         scenario == "switch",
@@ -362,7 +458,7 @@ def trial(args, scenario, n, directory, *, monitors=None):
             desktop.spawn(brain_cmd, env=env, cwd=house.REPO_ROOT, stdout=log, stderr=subprocess.STDOUT)
             if not house._wait_tcp(port):
                 raise RuntimeError("brain failed to start")
-            if scenario == "multi_monitor":
+            if scenario in ("multi_monitor", "tab_followup"):
                 desktop.focus_window(decoy)
                 decoy.check()
                 target.check(front=False)
@@ -385,7 +481,7 @@ def trial(args, scenario, n, directory, *, monitors=None):
                         break
                 else:
                     raise RuntimeError("missing client monitor banner")
-                if scenario == "multi_monitor":
+                if scenario in ("multi_monitor", "tab_followup"):
                     desktop.focus_window(decoy)
                     decoy.check()
                     target.check(front=False)
@@ -395,6 +491,8 @@ def trial(args, scenario, n, directory, *, monitors=None):
                     raise RuntimeError("release held keys or buttons before benchmarking")
                 for task in target_tasks:
                     step = run_step(bridge, messages, task, scenario, rng, directory, allowed)
+                    if scenario == "tab_followup":
+                        step["target_title"] = target.title()
                     steps.append(step)
                     if scenario == "switch" and len(steps) == 1:
                         if step["foreground_hwnd"] != note.hwnd or step["outcome"] != "DONE":
@@ -413,6 +511,11 @@ def trial(args, scenario, n, directory, *, monitors=None):
                     result["decoy_after_screenshot"] = str(decoy_after_shot)
                     decoy_diff_fraction = canvas_diff_fraction(decoy_before_shot, decoy_after_shot)
                     result["decoy_diff_fraction"] = decoy_diff_fraction
+                elif scenario == "tab_followup":
+                    result["target_after"] = browser_state(target, front=False)
+                    result["decoy_after"] = browser_state(decoy, front=False)
+                    target.screenshot_no_focus(directory / "target_after.png")
+                    result["target_after_screenshot"] = str(directory / "target_after.png")
                 elif steps[-1]["foreground_hwnd"] == browser.hwnd:
                     if scenario in ("tabs", "switch"):
                         result["after"] = browser_state(browser)
@@ -449,13 +552,22 @@ def trial(args, scenario, n, directory, *, monitors=None):
             )
         elif scenario == "tabs":
             passed = tabs_pass(result["before"], result.get("after", {}))
+        elif scenario == "tab_followup":
+            passed = tab_followup_pass(
+                steps,
+                result.get("target_after"),
+                result.get("decoy_after"),
+                events,
+                target.hwnd,
+                decoy.hwnd,
+            )
         elif scenario == "switch":
             passed = switch_pass([note.hwnd, browser.hwnd], steps, result["note_empty"],
                                  len(result["before"]["tabs"]) == 1 and result["before"] == result.get("after"))
         else:
             passed = stop_pass(steps[0], events)
         clean = all(not step["queues"] and step["ignored"] == step["injected"] and
-                    (scenario == "switch" or step["injected"]) for step in steps)
+                    (scenario in ("switch", "tab_followup") or step["injected"]) for step in steps)
         complete = len(steps) == len(target_tasks) and all(s["outcome"] == "DONE" for s in steps)
         result["true_success"] = bool(passed and clean and (complete or scenario == "stop_cancel"))
         result["false_completion"] = (complete and not passed) or (
@@ -486,7 +598,7 @@ def main():
     report = {"args": vars(args), "trials": [], "summary": {}}
     monitors = []
     topology_error = None
-    if args.scenario in ("all", "multi_monitor"):
+    if args.scenario in ("all", "multi_monitor", "tab_followup"):
         try:
             monitors = query_monitors()
         except Exception as exc:
@@ -501,7 +613,7 @@ def main():
         rows = []
         for n in range(1, args.trials + 1):
             row = trial(args, scenario, n, path / f"{scenario}-{n}",
-                        monitors=monitors if scenario == "multi_monitor" else None)
+                        monitors=monitors if scenario in ("multi_monitor", "tab_followup") else None)
             report["trials"].append(row)
             rows.append(row)
             times = [r["elapsed_s"] for r in rows if r["true_success"]]

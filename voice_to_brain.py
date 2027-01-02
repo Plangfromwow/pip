@@ -248,10 +248,20 @@ _BACKCHANNEL_PHRASES = frozenset({
     "oh no",
     "not bad",
     "good job",
+    "nice one",
+    "thank you so much",
+})
+
+# Only suppress confirmation-adjacent reactions when no reply/choice is pending.
+_CONTEXTUAL_BACKCHANNEL_PHRASES = frozenset({
+    "perfect",
+    "great",
+    "sounds good",
+    "got it",
 })
 
 
-def is_backchannel_utterance(text: str) -> bool:
+def is_backchannel_utterance(text: str, *, pending_reply: bool = False) -> bool:
     """Return True for casual spoken reactions/commentary ('oof', 'nice', 'oh cool')
     that should be ignored instead of queued as desktop tasks."""
     norm = normalize_transcript(text)
@@ -262,10 +272,13 @@ def is_backchannel_utterance(text: str) -> bool:
         return False
     if norm in _BACKCHANNEL_PHRASES:
         return True
+    if not pending_reply and norm in _CONTEXTUAL_BACKCHANNEL_PHRASES:
+        return True
     # Repeated single-word reactions like "nice nice" or "oof oof".
     parts = norm.split()
-    if len(parts) == 2 and parts[0] == parts[1] and parts[0] in _BACKCHANNEL_PHRASES:
-        return True
+    if len(parts) == 2 and parts[0] == parts[1]:
+        if parts[0] in _BACKCHANNEL_PHRASES or (not pending_reply and parts[0] in _CONTEXTUAL_BACKCHANNEL_PHRASES):
+            return True
     return False
 
 
@@ -1279,7 +1292,7 @@ class VoiceToBrain:
             return
 
         if self._target_choice:
-            if is_backchannel_utterance(text):
+            if is_backchannel_utterance(text, pending_reply=True):
                 self._say(f"[voice] ignored backchannel: {text}")
                 return
             rid, expires = self._target_choice

@@ -21,13 +21,16 @@ from .drive_plan import (
     browser_navigation,
     build_turn_prompt,
     compile_turn,
+    format_desktop_inventory,
     parse_plan_response,
 )
-from .drive_verify import verify_completion
+from .drive_verify import frame_diff_fraction, verify_completion
 from .loop import BrainConfig, RunResult
 
 ACTION_WAIT_S = 1.3
 OPEN_WAIT_S = 1.5
+NO_PROGRESS_DIFF_THRESHOLD = 0.003
+STUCK_SINGLE_CLICKS = 3
 USER_INTERRUPTED = "User input interrupted the task"
 USER_STOPPED = "User stopped the task"
 
@@ -95,6 +98,27 @@ def _is_visual(cmd: Command) -> bool:
     return cmd.verb in _VISUAL_VERBS or cmd.verb in {"double", "drag", "click", "type", "press", "scroll", "hold", "open"}
 
 
+def _near_click(a: tuple[int, int] | None, b: tuple[int, int] | None, radius: int = 24) -> bool:
+    if a is None or b is None:
+        return False
+    return abs(a[0] - b[0]) <= radius and abs(a[1] - b[1]) <= radius
+
+
+def _log_cmd_summary(cmd: Command) -> str:
+    """Safe, diagnostic one-line command summary for JSONL logs (never leaks typed text)."""
+    dest = cmd.args.get("destination")
+    if isinstance(dest, dict):
+        parts = [f"destination {dest.get('op', '')}".strip()]
+        for key in ("display", "window_id", "tab_id"):
+            if dest.get(key) is not None:
+                parts.append(f"{key}={dest[key]}")
+        return " ".join(parts)[:160]
+    if cmd.verb in ("type", "write"):
+        text = cmd.args.get("text", "")
+        return f"{cmd.verb} [typed {len(text) if isinstance(text, str) else 0} chars]"
+    return cmd.raw[:160]
+
+
 class FastDriveBrain:
     """Minimal brain contract used by ``Session.plan`` with a JSON planner."""
 
@@ -114,10 +138,22 @@ class FastDriveBrain:
         active_destination=None,
         expected_layout_epoch=None,
         expected_target_epoch=None,
+        verify_context: str = "",
+        resolve_tab_fn=None,
+        desktop_snapshot_fn=None,
+        resolve_destination_fn=None,
+        initial_snapshot=None,
     ):
         self.active_destination = active_destination
         self.expected_layout_epoch = expected_layout_epoch
         self.expected_target_epoch = expected_target_epoch
+        self.verify_context = verify_context
+        self.resolve_tab_fn = resolve_tab_fn
+        self.desktop_snapshot_fn = desktop_snapshot_fn
+        self.resolve_destination_fn = resolve_destination_fn
+        self._snapshot: dict | None = initial_snapshot
+        self._inventory_text: str = ""
+        self._had_inventory = False
         self.provider = provider
         self.escalation_provider = escalation_provider
         self.executor = executor
@@ -158,9 +194,23 @@ class FastDriveBrain:
         self._active_provider = provider
 
     # ------------------------------------------------------------ bookkeeping
+    @property
+    def initial_snapshot(self):
+        return self._snapshot
+
+    @initial_snapshot.setter
+    def initial_snapshot(self, snapshot):
+        # Session may prefetch after constructing the brain, before run().
+        self._snapshot = snapshot
+
     def _log(self, event: str, **fields: Any) -> None:
         if self.telemetry:
             try:
+                # Model output and resolver errors can echo private titles, even after refresh.
+                if self._had_inventory:
+                    for key in ("say", "summary", "text", "claim", "missing", "error", "errors", "parse_error"):
+                        if fields.get(key):
+                            fields[key] = "[redacted]"
                 self.telemetry.event(event, **fields)
             except Exception:
                 pass
@@ -293,10 +343,46 @@ class FastDriveBrain:
         return newest if newest is not None and ready(newest) else None
 
     # -------------------------------------------------------------- execution
-    def _accept_destination(self, result):
+    async def _refresh_snapshot(self):
+        self._snapshot = None
+        self._inventory_text = ""
+        if self.desktop_snapshot_fn is None:
+            return
+        try:
+            snapshot = self.desktop_snapshot_fn()
+            if inspect.isawaitable(snapshot):
+                snapshot = await snapshot
+            if isinstance(snapshot, dict):
+                self._snapshot = snapshot
+                self._had_inventory = True
+        except Exception as exc:
+            self._log("fast_drive_inventory_error", error=type(exc).__name__)
+
+    async def _resolve_destination(self, request):
+        if self.resolve_destination_fn is not None:
+            resolved = self.resolve_destination_fn(request, self._snapshot)
+        elif request["op"] == "switch_tab" and request.get("title") and self.resolve_tab_fn:
+            resolved = self.resolve_tab_fn(request["title"])
+        elif request["op"] in ("open", "switch_display"):
+            return request
+        else:
+            raise ValueError("Direct targeting unavailable for this request.")
+        if inspect.isawaitable(resolved):
+            resolved = await resolved
+        if not isinstance(resolved, dict) or not resolved.get("op"):
+            raise ValueError("No verified destination returned.")
+        for key in ("window_id", "tab_id"):
+            if key in request and request[key] != resolved.get(key):
+                raise ValueError("Resolved destination changed a requested ID.")
+        return resolved
+
+    def _accept_destination(self, result, requested_dest):
         obs = getattr(result, "observed", None) or {}
         if any(type(obs.get(k)) is not int for k in ("layout_epoch", "target_epoch")):
             raise ValueError("Unverified display change")
+        for key in ("layout_epoch", "target_epoch", "display", "window_id", "tab_id"):
+            if requested_dest.get(key) is not None and obs.get(key) != requested_dest[key]:
+                raise ValueError("Destination receipt did not match requested target")
         self.active_destination = obs
         self.expected_layout_epoch = obs["layout_epoch"]
         self.expected_target_epoch = obs["target_epoch"]
@@ -330,8 +416,6 @@ class FastDriveBrain:
                 results = [result]
             if results:
                 self._last_receipt = getattr(results[-1], "posted_client_t", None)
-                if commands[0].args.get("destination") and not _result_error(results[0]):
-                    self._accept_destination(results[0])
             stop_index: int | None = None
             for index, item in enumerate(results):
                 if _is_user_stop(item):
@@ -344,6 +428,9 @@ class FastDriveBrain:
                 if stop_index < len(commands):
                     self.confirmed.append(f"{commands[stop_index].raw} (interrupted by user)")
                 return None
+            dest = commands[0].args.get("destination")
+            if dest and (not results or not _result_error(results[0])):
+                self._accept_destination(results[0] if results else None, dest)
             for idx, cmd in enumerate(commands):
                 err = _result_error(results[idx]) if idx < len(results) else ""
                 if not err:
@@ -373,7 +460,7 @@ class FastDriveBrain:
                 return None
             err = _result_error(result)
             if not err and cmd.args.get("destination"):
-                self._accept_destination(result)
+                self._accept_destination(result, cmd.args["destination"])
             self.confirmed.append(cmd.raw if not err else f"{cmd.raw} (error: {err})")
             self._commands_run += 1
             if self._is_stopping():
@@ -403,6 +490,21 @@ class FastDriveBrain:
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
         started = self.clock.now()
+        result = await self._run(task, started)
+        self._log(
+            "run_done",
+            status=result.status,
+            summary=(result.summary or "")[:240],
+            claim=(result.claim or "")[:240],
+            turns=result.turns,
+            commands=result.commands,
+            elapsed_ms=round((self.clock.now() - started) * 1000),
+            verified_p=result.verified_p,
+            error=(result.error or "")[:240],
+        )
+        return result
+
+    async def _run(self, task: str, started: float) -> RunResult:
         max_turns = max(1, int(getattr(self.cfg, "max_turns", 6)))
         max_seconds = float(getattr(self.cfg, "max_seconds", 120.0))
         max_tokens = max(900, int(getattr(self.cfg, "max_tokens", 600)))
@@ -411,6 +513,11 @@ class FastDriveBrain:
         feedback: list[str] = []
         turns = 0
         consecutive_failures = 0
+        no_progress_turns = 0
+        consecutive_single_clicks = 0
+        last_click_xy: tuple[int, int] | None = None
+        last_click_target = None
+        escalated_reason = ""
         last_claim = ""
         last_missing = ""
         last_claim_turn = 0
@@ -442,16 +549,36 @@ class FastDriveBrain:
                     )
                 turns = turn
 
-                if (
-                    self.escalation_provider is not None
-                    and (self._use_escalation or consecutive_failures >= 2)
+                target = tuple(frame.meta.get(k, (self.active_destination or {}).get(k))
+                               for k in ("display", "window_id", "tab_id"))
+                if target != last_click_target:
+                    no_progress_turns = consecutive_single_clicks = 0
+                    last_click_xy = None
+                    last_click_target = target
+
+                if self.escalation_provider is not None and (
+                    self._use_escalation or consecutive_failures >= 2 or no_progress_turns >= 2
                 ):
+                    if not self._use_escalation:
+                        if consecutive_failures >= 2:
+                            escalated_reason = "consecutive_failures"
+                        elif consecutive_single_clicks >= STUCK_SINGLE_CLICKS:
+                            escalated_reason = "stuck_clicks"
+                        else:
+                            escalated_reason = "no_progress"
                     self._use_escalation = True
                     active = self.escalation_provider
                 else:
                     active = self.provider
                 self._active_provider = active
 
+                if turn == 1 and self._snapshot is None:
+                    await self._refresh_snapshot()
+                    if self._is_stopping():
+                        return self._stopped_result(turns, USER_STOPPED)
+                self._inventory_text = format_desktop_inventory(self._snapshot, current_display=frame.meta.get("display"))
+                self._had_inventory |= bool(self._snapshot)
+                windows = (self._snapshot or {}).get("windows") or []
                 prompt = build_turn_prompt(
                     task,
                     frame,
@@ -460,6 +587,7 @@ class FastDriveBrain:
                     history,
                     feedback,
                     [*self.hints, *self.private_hints] if self.private_hints else self.hints,
+                    inventory=self._inventory_text,
                 )
                 messages = [
                     Message("system", FAST_DRIVE_SYSTEM_PROMPT),
@@ -478,25 +606,75 @@ class FastDriveBrain:
                     provider=str(getattr(active, "name", "")),
                     elapsed_ms=round((self.clock.now() - plan_at) * 1000),
                     frame_seq=frame.seq,
+                    display=frame.meta.get("display"),
+                    window_id=frame.meta.get("window_id"),
                     escalated=self._use_escalation,
+                    escalated_reason=escalated_reason,
+                    consecutive_failures=consecutive_failures,
+                    no_progress_turns=no_progress_turns,
+                    inventory_windows=len(windows),
+                    inventory_tabs=sum(len(w.get("tabs") or []) for w in windows),
+                    mode=plan.mode,
                     actions=len(plan.actions),
                     fallback_commands=len(plan.commands),
                     done=plan.done,
+                    say=plan.say.strip()[:200],
+                    summary=plan.summary.strip()[:200],
+                    parse_error=plan.parse_error[:120],
                     in_tokens=int(getattr(timing, "input_tokens", 0) or 0),
                     out_tokens=int(getattr(timing, "output_tokens", 0) or 0),
                 )
 
+                # Hold `done=true` speech until visual verification succeeds so
+                # Pip never speaks an unverified answer and then contradicts it.
                 say = plan.say.strip()
-                if say:
+                if plan.mode in ("ask", "answer"):
+                    if plan.actions or plan.commands:
+                        feedback.append(f"{plan.mode} must have no actions. Use act for commands.")
+                        consecutive_failures += 1
+                        continue
+                    say = say or plan.summary.strip()
+                    if plan.mode == "ask":
+                        if say:
+                            self.said.append(say)
+                            await self._say(say)
+                        return RunResult(status="asked", summary=say, turns=turn, commands=self._commands_run)
+                    if not say:
+                        feedback.append("Provide a concise answer in say.")
+                        consecutive_failures += 1
+                        continue
+                    plan.done = True
+                    plan.summary = say
+                if say and not plan.done:
                     self.said.append(say)
+                    self._log("fast_drive_say", turn=turn, text=say[:200], deferred=False)
                     await self._say(say)
 
                 destination = None
+                actions = []
                 if plan.actions:
                     actions = browser_navigation(plan.actions, task)
-                    command_lines, destination = compile_turn(actions, frame.width, frame.height)
+                    try:
+                        command_lines, destination = compile_turn(actions, frame.width, frame.height)
+                    except ValueError as exc:
+                        feedback.append(str(exc))
+                        consecutive_failures += 1
+                        continue
                 else:
                     command_lines = list(plan.commands)
+
+                if destination:
+                    if destination["op"] == "refresh_desktop":
+                        await self._refresh_snapshot()
+                        feedback.append("Desktop inventory refreshed." if self._snapshot else "Desktop inventory unavailable.")
+                        continue
+                    try:
+                        destination = await self._resolve_destination(destination)
+                    except ValueError as exc:
+                        await self._refresh_snapshot()
+                        feedback.append(f"{exc} Recheck the latest inventory and replan using current IDs.")
+                        consecutive_failures += 1
+                        continue
 
                 commands: list[Command] = []
                 compile_feedback = ""
@@ -536,14 +714,16 @@ class FastDriveBrain:
                         before_frame = await self._fresh_ready_frame()
                     if before_frame is None:
                         return RunResult("unverified", summary="The target changed before dispatch.", turns=turn)
-                    if destination:
-                        feedback.append("Stay on the already focused target.")
-                        continue
                 before_seq = before_frame.seq
                 self._last_receipt = None
                 sent_at = self.clock.now()
 
-                errors = await self._execute_commands(commands, frame)
+                try:
+                    errors = await self._execute_commands(commands, frame)
+                except ValueError as exc:
+                    await self._refresh_snapshot()
+                    return RunResult(status="unverified", summary=str(exc), error=str(exc),
+                                     turns=turn, commands=self._commands_run, verified_p=0.0)
                 ack_at = self.clock.now()
                 if errors is None:
                     return self._stopped_result(turns, USER_INTERRUPTED)
@@ -557,28 +737,43 @@ class FastDriveBrain:
                 # never look at stale pre-action pixels.
                 after_frame: Frame | None = before_frame
                 got_fresh_frame = True
+                diff_frac: float | None = None
                 if had_visual_action or any(cmd.verb == "wait" for cmd in commands):
                     timeout = OPEN_WAIT_S if had_open else ACTION_WAIT_S
                     fresh = await self._wait_fresh(before_seq, timeout)
                     got_fresh_frame = fresh is not None
                     after_frame = fresh
+                    if fresh is not None:
+                        diff_frac = frame_diff_fraction(before_frame, fresh)
                     self._log(
-                        "fast_drive_batch", turn=turn, commands=len(commands),
+                        "fast_drive_batch",
+                        turn=turn,
+                        commands=len(commands),
                         verbs=[cmd.verb for cmd in commands],
+                        lines=[_log_cmd_summary(cmd) for cmd in commands],
                         exec_ms=round((ack_at - sent_at) * 1000),
                         frame_ms=round((self.clock.now() - ack_at) * 1000),
-                        before_seq=before_seq, after_seq=fresh.seq if fresh else None,
-                        failed=exec_failed, errors=errors,
+                        before_seq=before_seq,
+                        after_seq=fresh.seq if fresh else None,
+                        diff_fraction=round(diff_frac, 5) if diff_frac is not None else None,
+                        display=frame.meta.get("display"),
+                        failed=exec_failed,
+                        errors=errors,
                     )
                     if self._is_stopping():
                         return self._stopped_result(turns, USER_STOPPED)
 
+                if destination or had_open or any(a.get("op") == "navigate_url" for a in actions):
+                    await self._refresh_snapshot()
+                    self._inventory_text = format_desktop_inventory(
+                        self._snapshot, current_display=after_frame.meta.get("display") if after_frame else None
+                    )
                 if not got_fresh_frame:
                     # Do not re-plan or retry a destructive operation against
                     # the same pixels when capture stopped after dispatch.
                     return RunResult(status="unverified", summary="No fresh post-action screenshot arrived",
                                      turns=turn, commands=self._commands_run, verified_p=0.0)
-                command_text = "; ".join(cmd.raw for cmd in commands)
+                command_text = "; ".join(_log_cmd_summary(cmd) if destination else cmd.raw for cmd in commands)
                 if command_text:
                     entry = f"Turn {turn}: ran {command_text}"
                     if say:
@@ -587,11 +782,23 @@ class FastDriveBrain:
                     entry = f"Turn {turn}: said {say!r}; no actions" if say else f"Turn {turn}: no actions"
                 history.append(entry[:500])
 
+                if destination or had_open:
+                    no_progress_turns = consecutive_single_clicks = 0
+                    last_click_xy = last_click_target = None
                 if plan.done and not exec_failed:
                     summary = plan.summary.strip() or say or " ".join(self.said[-2:]) or "done"
                     verify_at = self.clock.now()
                     verified = await verify_completion(
-                        active, task, summary, before_frame, after_frame, commands, had_visual_action,
+                        active,
+                        task,
+                        summary,
+                        before_frame,
+                        after_frame,
+                        commands,
+                        had_visual_action,
+                        context=self.verify_context,
+                        inventory=self._inventory_text,
+                        mode=plan.mode,
                     )
                     if self._is_stopping():
                         return self._stopped_result(turns)
@@ -606,10 +813,15 @@ class FastDriveBrain:
                         verified=verified.verified,
                         confidence=verified.confidence,
                         missing=verified.missing,
+                        diff_fraction=round(diff_frac, 5) if diff_frac is not None else None,
                         in_tokens=int(getattr(v_timing, "input_tokens", 0) or 0),
                         out_tokens=int(getattr(v_timing, "output_tokens", 0) or 0),
                     )
                     if verified.verified:
+                        if say:
+                            self.said.append(say)
+                            self._log("fast_drive_say", turn=turn, text=say[:200], deferred=True)
+                            await self._say(say)
                         return RunResult(
                             status="done",
                             summary=summary,
@@ -617,6 +829,8 @@ class FastDriveBrain:
                             commands=self._commands_run,
                             verified_p=verified.confidence,
                         )
+                    if say:
+                        self._log("fast_drive_say_suppressed", turn=turn, text=say[:200], reason="unverified")
                     last_claim = summary
                     last_missing = verified.missing or "The screen did not show the task finished."
                     last_claim_turn = turn
@@ -627,6 +841,7 @@ class FastDriveBrain:
 
                 if exec_failed:
                     consecutive_failures += 1
+                    consecutive_single_clicks = 0
                     if compile_feedback:
                         feedback.append(compile_feedback)
                 elif not commands:
@@ -636,8 +851,31 @@ class FastDriveBrain:
                     )
                     feedback.append(message)
                     consecutive_failures += 1
+                    consecutive_single_clicks = 0
                 else:
                     consecutive_failures = 0
+                    non_wait = [c for c in commands if c.verb != "wait"]
+                    single_click = len(non_wait) == 1 and non_wait[0].verb == "click"
+                    cur_click_xy = (
+                        (int(non_wait[0].args.get("x", -1)), int(non_wait[0].args.get("y", -1)))
+                        if single_click
+                        else None
+                    )
+                    repeated_spot = single_click and _near_click(last_click_xy, cur_click_xy)
+                    if single_click:
+                        consecutive_single_clicks = consecutive_single_clicks + 1 if repeated_spot else 1
+                        last_click_xy = cur_click_xy
+                    elif non_wait:
+                        consecutive_single_clicks = 0
+                        last_click_xy = None
+                    if had_visual_action and diff_frac is not None and diff_frac < NO_PROGRESS_DIFF_THRESHOLD:
+                        no_progress_turns += 1
+                        feedback.append("Almost no visible change. Check the target or try a different approach.")
+                    elif repeated_spot:
+                        no_progress_turns += 1
+                        feedback.append("Repeated click at the same spot. Try a different approach.")
+                    elif non_wait:
+                        no_progress_turns = 0
                     if compile_feedback:
                         feedback.append(compile_feedback)
         except asyncio.CancelledError:
