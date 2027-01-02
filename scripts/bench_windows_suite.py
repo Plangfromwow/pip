@@ -594,9 +594,10 @@ def run_step(
             if confirm_queue:
                 confirm_next_at = now + 0.2
         if msg.startswith("CONFIRM_CLEAR ") and confirm_id is not None:
-            if "perfect" in step["injected"] and "deny" not in [p.lower() for p in step["injected"]]:
+            injected_low = [p.lower() for p in step["injected"]]
+            if "perfect" in injected_low and "deny" not in injected_low:
                 step["confirm_kept_after_perfect"] = False
-            elif "perfect" in step["injected"] and step.get("confirm_denied"):
+            elif "perfect" in injected_low and step.get("confirm_denied"):
                 step.setdefault("confirm_kept_after_perfect", True)
         if msg.startswith("SAY "):
             spoken = msg[4:].strip()
