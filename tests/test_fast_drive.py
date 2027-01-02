@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from freefall.brain.drive_plan import (
     FAST_DRIVE_SYSTEM_PROMPT,
@@ -31,6 +33,7 @@ from freefall.brain.fast_drive import FastDriveBrain
 from freefall.brain.loop import BrainConfig
 from freefall.clock import SessionClock
 from freefall.commands import Command, parse_line
+from freefall.safety.gate import SafetyGate
 from freefall.types import Frame
 
 
@@ -477,6 +480,157 @@ class DriveVerifyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FastDriveLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_requires_matching_confirmation_before_dispatch_even_unbridled(self):
+        from freefall.config import Config
+        from freefall.server import session as session_mod
+        from freefall.server.session import Session
+        from pip_confirm import classify_confirm_reply
+
+        for task, label, answer in [
+            ("Send that message.", "", "Deny"),
+            ("Send that message.", "Send Message", "Allow"),
+            ("Use the highlighted control.", "Delete draft", "Deny"),
+        ]:
+            with self.subTest(task=task, label=label, answer=answer):
+                requests = asyncio.Queue()
+                batches = []
+
+                async def reply(kind, **data):
+                    await session.receive(json.dumps(dict(type=kind, data=data)))
+
+                async def send(payload):
+                    event = json.loads(payload)
+                    data = event["data"]
+                    if event["type"] == "confirm.request":
+                        requests.put_nowait(data)
+                    if event["type"] == "computer.commands":
+                        batches.append([c["line"] for c in data["cmds"]])
+                        results = [dict(cmd_id=c["cmd_id"], ok=True, at=1.0) for c in data["cmds"]]
+                        await reply("computer.command.results", results=results)
+                        session.ring.push(Frame(b"after", 1280, 720, session.clock.now(), meta={"client_ts": 1.1}))
+
+                provider = ScriptedProvider("offline", [plan_json(
+                    actions=[dict(op="wait", ms=10), dict(op="click", x=500, y=500, label=label)], done=True,
+                )])
+                session = Session(Config(decider="local", grounder="", gate_profile="floor"), ws=SimpleNamespace(send=send))
+                self.addAsyncCleanup(session.close)
+                session.local = False
+                session.owner = session.consent = True
+                session.mode, session.modes, session.platform = "drive", {"drive"}, "windows"
+                session.ring.push(_frame(), seq=1)
+                with (
+                    patch.dict(os.environ, FREEFALL_FAST_DRIVE="1", FREEFALL_UNBRIDLED="1"),
+                    patch.object(session_mod, "get_provider", return_value=provider),
+                    patch.object(session, "require_key", return_value=None),
+                ):
+                    started = await session.start(task, mode="drive", user=True)
+                    request = await asyncio.wait_for(requests.get(), 2)
+                    cid = request["confirm_id"]
+                    self.assertTrue(cid)
+                    self.assertEqual(request["countdown_s"], 60)
+                    self.assertIn("delete" if "Delete" in label else "send", request["summary"].lower())
+                    self.assertIsNone(classify_confirm_reply("Perfect"))
+                    await reply("confirm.reply", confirm_id="unrelated", approved=True)
+                    self.assertFalse(session.pending[cid].done())
+                    self.assertEqual(batches, [])
+                    approved = classify_confirm_reply(answer) == "approve"
+                    await reply("confirm.reply", confirm_id=cid, approved=approved)
+                    await asyncio.wait_for(session.job, 2)
+                desc = session.describe(session.tasks.get(started["task_id"]))
+                self.assertEqual(desc["state"], "done" if approved else "stopped")
+                self.assertEqual(batches, [["wait 10", "click 640 360"]] if approved else [])
+                self.assertEqual(len(provider.verify_calls), int(approved))
+                self.assertNotIn(cid, session.pending)
+
+    async def test_floor_checks_plan_raw_commands_and_confirmation_switch(self):
+        click = dict(op="click", x=100, y=200)
+        for task, plan, enabled, guarded in [
+            ("Click it", plan_json(actions=[click], summary="Send Message", done=True), True, True),
+            ("Delete that file", "click 10 20\ndone", True, True),
+            ("Submit the form", plan_json(actions=[dict(op="press", key="enter")], done=True), True, True),
+            ("Pay now", plan_json(actions=[click], done=True), False, True),
+            ("Reserve one unit and pay now", plan_json(actions=[click], done=True), True, True),
+            ("Purchase this item", plan_json(actions=[click], done=True), True, True),
+            ("Enter my password", plan_json(actions=[dict(op="type", text="fictional")], done=True), False, True),
+            ("Send it", plan_json(actions=[click], done=True), False, False),
+            *((label, plan_json(actions=[dict(click, label=label)], done=True), True, False)
+              for label in ("Star Repository", "Play Video", "Save Delivery", "Reserve 1 Unit")),
+        ]:
+            with self.subTest(task=task, enabled=enabled):
+                ring = FakeRing(_frame())
+                executor = SequentialExecutor(ring)
+                confirm = AsyncMock(return_value=False)
+                gate = SafetyGate(live=True, platform="windows", profile="floor", confirmations=enabled, confirm=confirm)
+                brain = FastDriveBrain(ScriptedProvider("offline", [plan]), executor, ring, SessionClock(), gate=gate)
+                result = await brain.run(task)
+                self.assertEqual(confirm.await_count, int(guarded))
+                self.assertEqual(result.status, "stopped" if guarded else "done")
+                self.assertEqual(len(executor.executed), int(not guarded))
+
+    async def test_near_static_activation_waits_for_repaint_before_verifying(self):
+        for action in (dict(op="click", x=480, y=574), dict(op="press", key="enter")):
+            with self.subTest(action=action):
+                ring = FakeRing(_frame(b"modal"))
+                clock = SimpleNamespace(now=lambda: ring.newest().t)
+                executor = BatchExecutor(ring, push_fresh=False)
+                provider = ScriptedProvider("offline", [plan_json(
+                    actions=[dict(op="wait", ms=2500), action], done=True, summary="Reserved one unit",
+                )])
+                gate = SafetyGate(live=True, profile="floor", platform="windows", confirm=AsyncMock(return_value=True))
+                brain = FastDriveBrain(provider, executor, ring, clock, gate=gate)
+                waits = []
+
+                async def repaint(predicate, timeout):
+                    waits.append(timeout)
+                    frame = ring.push(_frame(b"modal-hover", t=0.115) if len(waits) == 1
+                                      else _frame(b"success banner", t=0.2))
+                    return frame if predicate(frame) else None
+
+                ring.wait_for = repaint
+                with patch("freefall.brain.fast_drive.frame_diff_fraction", side_effect=[0.00007, 0.12]):
+                    result = await brain.run("I meant South. Reserve one unit there instead.")
+                self.assertEqual((result.status, result.turns, result.commands), ("done", 1, 2))
+                self.assertEqual(len(executor.batches), 1)
+                self.assertEqual(gate.confirm.await_count, int(action["op"] == "press"))
+                self.assertEqual(len(waits), 2)
+                self.assertTrue(0.1 <= waits[1] <= 0.4)
+                self.assertEqual([f.jpeg for f in provider.verify_calls[0]["images"]], [b"modal", b"success banner"])
+
+    async def test_unchanged_click_exhausts_one_budget_without_claiming_success(self):
+        ring = FakeRing(_frame(b"modal"))
+        clock = SimpleNamespace(now=lambda: ring.newest().t)
+        waits = []
+
+        async def unchanged(predicate, timeout):
+            waits.append(timeout)
+            if len(waits) > 2:
+                return None
+            frame = ring.push(_frame(b"modal", t=0.25 if len(waits) == 1 else 0.55))
+            return frame if predicate(frame) else None
+
+        ring.wait_for = unchanged
+        executor = BatchExecutor(ring, same_bytes=True)
+        provider = ScriptedProvider("offline", [plan_json(actions=[dict(op="click")], done=True)])
+        brain = FastDriveBrain(provider, executor, ring, clock, config=BrainConfig(max_turns=1))
+        result = await brain.run("Reserve one unit")
+        self.assertEqual((result.status, result.commands), ("unverified", 1))
+        self.assertFalse(provider.verify_calls)
+        # The executor pushes its first unchanged frame at the 0.1s receipt.
+        self.assertEqual([round(wait, 2) for wait in waits], [0.45, 0.3])
+
+    async def test_instant_click_skips_settle_and_warns_on_failed_verification(self):
+        ring = FakeRing(_frame())
+        ring.wait_for = AsyncMock()
+        provider = ScriptedProvider("offline", [
+            plan_json(actions=[dict(op="click", x=500, y=500)], done=True), plan_json(done=True),
+        ], verifications=['{"verified":false,"missing":"Still loading"}', '{"verified":true,"confidence":0.95}'])
+        executor = BatchExecutor(ring)
+        result = await FastDriveBrain(provider, executor, ring, SessionClock()).run("Reserve one unit")
+        self.assertEqual(result.status, "done")
+        self.assertEqual(executor.executed, ["click 640 360"])
+        ring.wait_for.assert_not_awaited()
+        self.assertIn("already fired", provider.plan_calls[1]["messages"][-1].content)
+
     async def test_clear_shortcuts_execute_in_one_batch(self):
         for key in ("delete", "del", "backspace", "bksp"):
             with self.subTest(key=key):

@@ -1,7 +1,7 @@
-"""FastDriveLoop: a clean, unbridled Windows drive loop for vision models.
+"""FastDriveLoop: a Windows drive loop for vision models.
 
 The model replies with one JSON plan per turn. Actions are compiled to ordinary
-Freefall command lines and executed directly (no SafetyGate confirmations).
+Freefall command lines and checked before the batch is dispatched.
 Completion is never trusted from the model's text alone: a local pixel-diff
 check and a compact vision verification decide whether the task is really done.
 """
@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from typing import Any
 
 from ..commands import MUTATING, Command, parse_line
 from ..providers.base import Message
+from ..safety.gate import GATE_FLOOR, SafetyGate, Verdict, act_kinds, fires_at_point, is_focus_key, presses_return
 from ..types import Frame
 from .drive_plan import (
     FAST_DRIVE_SYSTEM_PROMPT,
@@ -30,6 +32,7 @@ from .loop import BrainConfig, RunResult
 ACTION_WAIT_S = 1.3
 OPEN_WAIT_S = 1.5
 NO_PROGRESS_DIFF_THRESHOLD = 0.003
+SETTLE_AFTER_ACK_S = 0.45
 STUCK_SINGLE_CLICKS = 3
 USER_INTERRUPTED = "User input interrupted the task"
 USER_STOPPED = "User stopped the task"
@@ -129,6 +132,7 @@ class FastDriveBrain:
         ring,
         clock,
         *,
+        gate: SafetyGate | None = None,
         escalation_provider=None,
         config: BrainConfig | None = None,
         telemetry=None,
@@ -174,6 +178,7 @@ class FastDriveBrain:
                     except Exception:
                         pass
         self.cfg = config
+        self.gate = gate or SafetyGate(live=not config.dry_run, platform="windows", profile=GATE_FLOOR)
 
         # Attributes read by Session.plan / routines / server bookkeeping.
         self.confirmed: list[str] = []
@@ -387,8 +392,56 @@ class FastDriveBrain:
         self.expected_layout_epoch = obs["layout_epoch"]
         self.expected_target_epoch = obs["target_epoch"]
 
+    async def _authorize(
+        self, commands: list[Command], sources: list[dict], frame: Frame, task: str, plan: ParsedPlan,
+    ) -> bool:
+        """Check the whole batch before dispatch so refusal also stops its prefix."""
+        # The general floor treats every reservation as a booking. Allocating
+        # inventory by unit is not a purchase. Keep any other intent intact.
+        request = re.sub(
+            r"\breserv(?:e[ds]?|ing)\s+(?:one|an?|\d+)\s+units?\b", "allocate stock", task, flags=re.I,
+        )
+        intent = act_kinds(task) | act_kinds(plan.say) | act_kinds(plan.summary)
+        for cmd, source in zip(commands, sources, strict=True):
+            if self._is_stopping():
+                return False
+            # Only the compiler's fixed Ctrl+L / URL / Enter sequence supplies
+            # known focus. Planner labels may add risk, never clear a blind ask.
+            navigation = source.get("op") == "navigate_url"
+            fields = ("label", "target", "intent", "name", "button", "button_label")
+            if cmd.verb in ("click", "double"):
+                fields += ("text",)
+            label = " ".join(
+                value for key in fields
+                if isinstance(value := source.get(key), str)
+            )
+            kinds = act_kinds(label)
+            v = await self.gate.assess(
+                cmd, frame, request=request,
+                under="Address bar" if navigation else (label if kinds else ""),
+                focus=[{"role": "AXTextField"}] if navigation else (),
+            )
+            # The floor expects the brain to catch blind clicks on an already
+            # composed draft (see Brain._blind_commit_verdict).
+            activates = fires_at_point(cmd) or is_focus_key(cmd) or self.gate.submits(cmd)
+            if not navigation and v.action != "deny" and (activates or cmd.verb in ("type", "write")):
+                kinds |= intent
+                forced = bool(kinds & {"credentials", "payment", "signature"})
+                if kinds and (activates or forced):
+                    what = ", ".join(sorted(kinds - {"risky"})) or "sensitive action"
+                    if v.action == "allow":
+                        v = Verdict("confirm", f"Planned action: {what}", force=forced)
+                    else:
+                        v.force |= forced
+                        v.reason = f"Planned action: {what}. {v.reason}"
+            verdict = await self.gate.finalize(cmd, v)
+            # Dry runs report asks without prompting or injecting input.
+            if verdict.action == "deny" or (verdict.action == "confirm" and self.gate.live):
+                return False
+        return not self._is_stopping()
+
     async def _execute_commands(self, commands: list[Command], frame: Frame) -> list[str] | None:
-        """Run commands directly (no SafetyGate). Return errors, or None on stop."""
+        """Dispatch an authorized batch. Return errors, or None on stop."""
         if not commands:
             return []
         if self._is_stopping():
@@ -645,23 +698,20 @@ class FastDriveBrain:
                         continue
                     plan.done = True
                     plan.summary = say
-                if say and not plan.done:
-                    self.said.append(say)
-                    self._log("fast_drive_say", turn=turn, text=say[:200], deferred=False)
-                    await self._say(say)
-
                 destination = None
                 actions = []
+                sources = []
                 if plan.actions:
                     actions = browser_navigation(plan.actions, task)
                     try:
-                        command_lines, destination = compile_turn(actions, frame.width, frame.height)
+                        command_lines, destination = compile_turn(actions, frame.width, frame.height, sources=sources)
                     except ValueError as exc:
                         feedback.append(str(exc))
                         consecutive_failures += 1
                         continue
                 else:
                     command_lines = list(plan.commands)
+                    sources = [{} for _ in command_lines]
 
                 if destination:
                     if destination["op"] == "refresh_desktop":
@@ -677,13 +727,15 @@ class FastDriveBrain:
                         continue
 
                 commands: list[Command] = []
+                command_sources = []
                 compile_feedback = ""
-                for line in command_lines:
+                for line, source in zip(command_lines, sources, strict=True):
                     parsed = parse_line(line, width=frame.width, height=frame.height)
                     if isinstance(parsed, Command):
                         if destination:
                             parsed.args["destination"] = destination
                         commands.append(parsed)
+                        command_sources.append(source)
                     elif parsed is not None:
                         reason = getattr(parsed, "reason", "invalid command")
                         compile_feedback = f"Ignored an invalid command line: {reason}"
@@ -704,6 +756,12 @@ class FastDriveBrain:
                     consecutive_failures += 1
                     continue
 
+                if commands and not await self._authorize(commands, command_sources, frame, task, plan):
+                    return self._stopped_result(turns, "The requested action was not confirmed.")
+                if say and not plan.done:
+                    self.said.append(say)
+                    self._log("fast_drive_say", turn=turn, text=say[:200], deferred=False)
+                    await self._say(say)
                 had_visual_action = any(_is_visual(cmd) for cmd in commands)
                 had_open = any(cmd.verb == "open" for cmd in commands)
                 # Planning can span several regular captures. Only a later
@@ -725,6 +783,8 @@ class FastDriveBrain:
                     return RunResult(status="unverified", summary=str(exc), error=str(exc),
                                      turns=turn, commands=self._commands_run, verified_p=0.0)
                 ack_at = self.clock.now()
+                last = next((c for c in reversed(commands) if c.verb != "wait"), None)
+                activation = last if last and (last.verb in ("click", "double") or presses_return(last)) else None
                 if errors is None:
                     return self._stopped_result(turns, USER_INTERRUPTED)
                 exec_failed = bool(errors)
@@ -745,6 +805,17 @@ class FastDriveBrain:
                     after_frame = fresh
                     if fresh is not None:
                         diff_frac = frame_diff_fraction(before_frame, fresh)
+                        # A native receipt can predate an asynchronous DOM update.
+                        # Spend only the remainder of the post-ack budget.
+                        while activation and not exec_failed and diff_frac < NO_PROGRESS_DIFF_THRESHOLD:
+                            remaining = SETTLE_AFTER_ACK_S - (self.clock.now() - ack_at)
+                            if remaining <= 0 or self._is_stopping():
+                                break
+                            newer = await self._wait_fresh(fresh.seq, remaining)
+                            if newer is None:
+                                break
+                            after_frame = fresh = newer
+                            diff_frac = frame_diff_fraction(before_frame, fresh)
                     self._log(
                         "fast_drive_batch",
                         turn=turn,
@@ -781,6 +852,11 @@ class FastDriveBrain:
                 else:
                     entry = f"Turn {turn}: said {say!r}; no actions" if say else f"Turn {turn}: no actions"
                 history.append(entry[:500])
+                if activation and not exec_failed:
+                    history.append(
+                        f"Turn {turn}: {activation.raw} already fired. Check for a success banner or pending update. "
+                        "Do not reopen or repeat a submission that may have succeeded."
+                    )
 
                 if destination or had_open:
                     no_progress_turns = consecutive_single_clicks = 0

@@ -1787,14 +1787,36 @@ class Session:
             return self._fast_drive_brain(spec)
         return self.brain(provider, decider, planning=True, model=model)
 
+    async def _fast_drive_confirm(self, cmd, verdict):
+        """FastDrive batches have no single cmd_id. Ask before posting any of them.
+
+        WireGate.ask auto-allows unbridled Drive. Here only the client may
+        auto-approve, using the same correlated reply as a spoken decision.
+        """
+        key = uuid.uuid4().hex
+        await self.label("Waiting for you")
+        try:
+            approved = await self.request(
+                key, "confirm.request", 60, confirm_id=key, countdown_s=60,
+                summary=f"{cmd.verb}: {verdict.reason}"[:300],
+            )
+            return approved is True
+        finally:
+            await self.label("Working")
+
     def _fast_drive_brain(self, spec: str):
-        """Dedicated unbridled Windows Drive controller (FastDriveLoop)."""
+        """Dedicated Windows Drive controller (FastDriveLoop)."""
         from ..brain.fast_drive import FastDriveBrain
+        from ..safety.gate import GATE_FLOOR, SafetyGate
 
         cfg = self.cfg
         sink = WireSink(self, scripted=scripted(spec), provider=spec)
         sync_held(sink.held, self.state.get("held", []))
         b = FastDriveBrain(
+            gate=SafetyGate(
+                live=True, platform=self.platform, profile=GATE_FLOOR,
+                confirmations=self.confirmations, confirm=self._fast_drive_confirm,
+            ),
             provider=get_provider(spec, cfg),
             escalation_provider=(
                 get_provider(cfg.escalate_model, cfg)
